@@ -23,6 +23,8 @@
 - 修复定时重启硬编码 `/usr/bin/systemctl` 及 `08:09` 这类带前导零时间触发 Bash 八进制算术报错的问题，并补充 `direct` 容器模式定时重启支持。
 - 修复 `xray_manager.sh` 在老版 `systemd`（<240）下因 `StandardOutput=append:` 导致服务启动失败的问题。
 - 修复 `parser.sh` 中 `wc -c` 输出清洗（`tr -cd '0-9'`）。
+- 加固 `xldj.sh` 与 `xray_manager.sh` 的 `apt-get` 防卡死参数（关闭 `needrestart`、`ucf`、`apt-listchanges` 交互，切断 `</dev/null`，添加 `--no-install-recommends`、`--force-confdef`、`--force-confold`、`--force-unsafe-io` 及残留 `dpkg` 事务自愈）。
+- 新增 `_extract_zip_files` 多引擎 ZIP 解压（`unzip` → `python3` → `busybox unzip` → `bsdtar` → `7z` → 最后兜底装 `unzip`），解决 Ubuntu 22.04 安装 Xray 强跑 `apt-get install unzip` 卡死问题。
 
 ## 常用诊断命令
 - `bash xldj.sh check-os` / `doctor`：查看系统、发行版家族、包管理器、Init 模式、架构、libc、SELinux 及防火墙工具状态。

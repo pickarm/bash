@@ -253,8 +253,24 @@ if ! declare -f _pkg_install >/dev/null 2>&1; then
         if command -v apk >/dev/null; then
             apk add --no-cache $pkgs >/dev/null 2>&1
         elif command -v apt-get >/dev/null; then
-            if [ ! -d "/var/lib/apt/lists" ] || [ "$(ls -A /var/lib/apt/lists/ 2>/dev/null | wc -l)" -le 1 ]; then
-                apt-get update -qq >/dev/null 2>&1
+            local apt_env=(
+                DEBIAN_FRONTEND=noninteractive
+                DEBIAN_PRIORITY=critical
+                NEEDRESTART_MODE=l
+                NEEDRESTART_SUSPEND=1
+                UCF_FORCE_CONFOLD=1
+                APT_LISTCHANGES_FRONTEND=none
+            )
+            local apt_opts=(
+                -o Dpkg::Lock::Timeout="${SB_APT_LOCK_TIMEOUT:-30}"
+                -o Dpkg::Use-Pty=0
+                -o Acquire::Languages=none
+                -o Dpkg::Options::="--force-confdef"
+                -o Dpkg::Options::="--force-confold"
+                -o Dpkg::Options::="--force-unsafe-io"
+            )
+            if [ ! -d "/var/lib/apt/lists" ] || [ "$(ls -A /var/lib/apt/lists/ 2>/dev/null | wc -l | tr -cd '0-9')" -le 1 ]; then
+                env "${apt_env[@]}" apt-get update -qq "${apt_opts[@]}" </dev/null >/dev/null 2>&1
             fi
             if [ -f /run/.containerenv ] || grep -qaE 'libpod|podman' /proc/1/cgroup /proc/1/environ 2>/dev/null; then
                 local pkg
@@ -262,17 +278,17 @@ if ! declare -f _pkg_install >/dev/null 2>&1; then
                     if dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q 'install ok installed'; then
                         continue
                     fi
-                    if ! DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-                        -o Dpkg::Use-Pty=0 -o Acquire::Languages=none "$pkg" >/dev/null 2>&1; then
-                        apt-get update -qq -o Acquire::Languages=none >/dev/null 2>&1 || return 1
-                        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-                            -o Dpkg::Use-Pty=0 -o Acquire::Languages=none "$pkg" >/dev/null 2>&1 || return 1
+                    if ! env "${apt_env[@]}" apt-get install -y --no-install-recommends \
+                        "${apt_opts[@]}" "$pkg" </dev/null >/dev/null 2>&1; then
+                        env "${apt_env[@]}" apt-get update -qq "${apt_opts[@]}" </dev/null >/dev/null 2>&1 || return 1
+                        env "${apt_env[@]}" apt-get install -y --no-install-recommends \
+                            "${apt_opts[@]}" "$pkg" </dev/null >/dev/null 2>&1 || return 1
                     fi
                 done
             else
-                DEBIAN_FRONTEND=noninteractive apt-get install -y $pkgs >/dev/null 2>&1 || {
-                    apt-get update -qq >/dev/null 2>&1
-                    DEBIAN_FRONTEND=noninteractive apt-get install -y $pkgs >/dev/null 2>&1
+                env "${apt_env[@]}" apt-get install -y --no-install-recommends "${apt_opts[@]}" $pkgs </dev/null >/dev/null 2>&1 || {
+                    env "${apt_env[@]}" apt-get update -qq "${apt_opts[@]}" </dev/null >/dev/null 2>&1
+                    env "${apt_env[@]}" apt-get install -y --no-install-recommends "${apt_opts[@]}" $pkgs </dev/null >/dev/null 2>&1
                 }
             fi
         elif command -v dnf >/dev/null; then dnf install -y $pkgs >/dev/null 2>&1
@@ -283,23 +299,103 @@ if ! declare -f _pkg_install >/dev/null 2>&1; then
     }
 fi
 
+_xray_has_zip_extractor() {
+    command -v unzip >/dev/null 2>&1 && return 0
+    command -v python3 >/dev/null 2>&1 && python3 -c 'import zipfile' >/dev/null 2>&1 && return 0
+    command -v busybox >/dev/null 2>&1 && busybox unzip -h >/dev/null 2>&1 && return 0
+    command -v bsdtar >/dev/null 2>&1 && return 0
+    command -v 7z >/dev/null 2>&1 && return 0
+    return 1
+}
+
+if ! declare -f _extract_zip_files >/dev/null 2>&1; then
+    _extract_zip_files() {
+        local zip_path="$1" dest_dir="$2"
+        shift 2
+        local entries=("$@") entry extracted_any=0
+        [ -f "$zip_path" ] || return 1
+        mkdir -p "$dest_dir" || return 1
+        if command -v unzip >/dev/null 2>&1; then
+            for entry in "${entries[@]}"; do
+                if unzip -p "$zip_path" "$entry" > "${dest_dir}/$(basename "$entry")" 2>/dev/null && [ -s "${dest_dir}/$(basename "$entry")" ]; then
+                    extracted_any=1
+                else
+                    rm -f "${dest_dir}/$(basename "$entry")"
+                fi
+            done
+            [ "$extracted_any" -eq 1 ] && return 0
+        fi
+        if command -v python3 >/dev/null 2>&1 && python3 -c 'import zipfile' >/dev/null 2>&1; then
+            python3 - "$zip_path" "$dest_dir" "${entries[@]}" <<'PY_UNZIP' && return 0
+import os, sys, zipfile
+from pathlib import Path
+zip_path, dest_dir, entries = sys.argv[1], Path(sys.argv[2]).resolve(), sys.argv[3:]
+extracted = 0
+with zipfile.ZipFile(zip_path, "r") as zf:
+    names = set(zf.namelist())
+    for name in entries:
+        if name not in names:
+            continue
+        with zf.open(name, "r") as src, open(dest_dir / os.path.basename(name), "wb") as dst:
+            dst.write(src.read())
+        extracted += 1
+sys.exit(0 if extracted > 0 else 1)
+PY_UNZIP
+        fi
+        if command -v busybox >/dev/null 2>&1 && busybox unzip -h >/dev/null 2>&1; then
+            for entry in "${entries[@]}"; do
+                if busybox unzip -o "$zip_path" "$entry" -d "$dest_dir" >/dev/null 2>&1 && [ -s "${dest_dir}/$(basename "$entry")" ]; then
+                    extracted_any=1
+                fi
+            done
+            [ "$extracted_any" -eq 1 ] && return 0
+        fi
+        if command -v bsdtar >/dev/null 2>&1; then
+            bsdtar -xf "$zip_path" -C "$dest_dir" "${entries[@]}" >/dev/null 2>&1 && return 0
+        fi
+        if command -v 7z >/dev/null 2>&1; then
+            7z e -y -o"$dest_dir" "$zip_path" "${entries[@]}" >/dev/null 2>&1 && return 0
+        fi
+        _pkg_install unzip || return 1
+        command -v unzip >/dev/null 2>&1 || return 1
+        for entry in "${entries[@]}"; do
+            if unzip -p "$zip_path" "$entry" > "${dest_dir}/$(basename "$entry")" 2>/dev/null && [ -s "${dest_dir}/$(basename "$entry")" ]; then
+                extracted_any=1
+            else
+                rm -f "${dest_dir}/$(basename "$entry")"
+            fi
+        done
+        [ "$extracted_any" -eq 1 ]
+    }
+fi
+
 _ensure_xray_dependencies() {
-    local cmd missing="" lock_pkg="util-linux"
-    for cmd in jq openssl wget unzip flock; do
+    local cmd missing="" lock_pkg="util-linux" need_unzip=0
+    for cmd in jq openssl wget flock; do
         command -v "$cmd" >/dev/null 2>&1 || missing="${missing} ${cmd}"
     done
+    if ! _xray_has_zip_extractor; then
+        need_unzip=1
+        missing="${missing} unzip"
+    fi
     if [ -n "$missing" ]; then
         _info "正在补齐 Xray 管理依赖:${missing}"
         command -v apk >/dev/null 2>&1 && lock_pkg="util-linux-misc"
-        _pkg_install jq openssl wget unzip ca-certificates "$lock_pkg" >/dev/null 2>&1 || true
+        local pkgs_to_install="jq openssl wget ca-certificates $lock_pkg"
+        [ "$need_unzip" -eq 1 ] && pkgs_to_install="$pkgs_to_install unzip"
+        _pkg_install $pkgs_to_install >/dev/null 2>&1 || true
         command -v flock >/dev/null 2>&1 || _pkg_install util-linux >/dev/null 2>&1 || true
     fi
-    for cmd in jq openssl wget unzip flock; do
+    for cmd in jq openssl wget flock; do
         if ! command -v "$cmd" >/dev/null 2>&1; then
             _error "缺少 Xray 管理依赖: $cmd"
             return 1
         fi
     done
+    if ! _xray_has_zip_extractor; then
+        _error "缺少可用的 ZIP 解压工具（unzip / python3 / busybox unzip）。"
+        return 1
+    fi
 }
 
 # --- Xray 专用原子 JSON 修改 ---
@@ -662,10 +758,7 @@ _generate_xray_cert() {
 
 _install_xray() {
     _info "正在安装/更新 Xray-core..."
-    
-    # 确保 unzip 可用
-    command -v unzip &>/dev/null || _pkg_install unzip
-    
+
     local arch=$(uname -m)
     local xray_arch=""
     case "$arch" in
@@ -724,20 +817,15 @@ _install_xray() {
         return 1
     fi
 
-    # 只提取运行所需的三个文件，避免完整展开压缩包中的额外资产。
-    # 尤其在 128MB 容器中，完整解压后再复制核心会造成明显的页缓存峰值。
-    if ! unzip -tq "$tmp_zip" >/dev/null 2>&1 || ! unzip -p "$tmp_zip" xray > "${tmp_dir}/xray"; then
+    # 只提取运行所需的三个文件，优先复用已有 unzip/python3/busybox，避免强跑 apt-get 卡死。
+    if ! _extract_zip_files "$tmp_zip" "$tmp_dir" xray geoip.dat geosite.dat || [ ! -s "${tmp_dir}/xray" ]; then
         _error "Xray 解压失败！"
         rm -rf "$tmp_dir"
         return 1
     fi
     local geodata_file
     for geodata_file in geoip.dat geosite.dat; do
-        if unzip -p "$tmp_zip" "$geodata_file" > "${tmp_dir}/${geodata_file}" 2>/dev/null; then
-            chmod 600 "${tmp_dir}/${geodata_file}" 2>/dev/null || true
-        else
-            rm -f -- "${tmp_dir}/${geodata_file}"
-        fi
+        [ -f "${tmp_dir}/${geodata_file}" ] && chmod 600 "${tmp_dir}/${geodata_file}" 2>/dev/null || true
     done
     
     if [ ! -f "${tmp_dir}/xray" ]; then

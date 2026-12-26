@@ -77,8 +77,8 @@ if [ -z "${BASH_VERSION:-}" ]; then
         exec bash "$0" "$@"
     elif command -v apt-get >/dev/null 2>&1; then
         echo "[信息] 检测到 Debian/Ubuntu 系系统，正在安装 bash/curl/证书..." >&2
-        xl_timeout 120 env DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
-        xl_timeout 120 env DEBIAN_FRONTEND=noninteractive apt-get install -y bash curl ca-certificates >/dev/null 2>&1 || true
+        xl_timeout 120 env DEBIAN_FRONTEND=noninteractive DEBIAN_PRIORITY=critical NEEDRESTART_MODE=l NEEDRESTART_SUSPEND=1 UCF_FORCE_CONFOLD=1 APT_LISTCHANGES_FRONTEND=none apt-get update -qq -o Dpkg::Lock::Timeout=30 -o DPkg::Use-Pty=0 </dev/null >/dev/null 2>&1 || true
+        xl_timeout 120 env DEBIAN_FRONTEND=noninteractive DEBIAN_PRIORITY=critical NEEDRESTART_MODE=l NEEDRESTART_SUSPEND=1 UCF_FORCE_CONFOLD=1 APT_LISTCHANGES_FRONTEND=none apt-get install -y --no-install-recommends -o Dpkg::Lock::Timeout=30 -o DPkg::Use-Pty=0 -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" -o Dpkg::Options::="--force-unsafe-io" bash curl ca-certificates </dev/null >/dev/null 2>&1 || true
     elif command -v dnf >/dev/null 2>&1; then
         echo "[信息] 检测到 RHEL/Fedora 系系统，正在使用 dnf 安装 bash/curl/证书..." >&2
         xl_timeout 120 dnf install -y bash curl ca-certificates >/dev/null 2>&1 || true
@@ -959,20 +959,38 @@ _pkg_install() {
             ;;
         apt)
             _info "apt 安装: $mapped"
+            local apt_env=(
+                DEBIAN_FRONTEND=noninteractive
+                DEBIAN_PRIORITY=critical
+                NEEDRESTART_MODE=l
+                NEEDRESTART_SUSPEND=1
+                UCF_FORCE_CONFOLD=1
+                APT_LISTCHANGES_FRONTEND=none
+            )
             local apt_common=(
                 -o Dpkg::Lock::Timeout="${SB_APT_LOCK_TIMEOUT:-30}"
                 -o Acquire::Retries=1
                 -o Acquire::http::Timeout=20
                 -o Acquire::https::Timeout=20
                 -o DPkg::Use-Pty=0
+                -o Dpkg::Options::="--force-confdef"
+                -o Dpkg::Options::="--force-confold"
+                -o Dpkg::Options::="--force-unsafe-io"
             )
-            if [ ! -d "/var/lib/apt/lists" ] || [ "$(ls -A /var/lib/apt/lists/ 2>/dev/null | wc -l | tr -cd '0-9')" -le 1 ]; then
-                _with_timeout "$SB_INSTALL_TIMEOUT" env DEBIAN_FRONTEND=noninteractive apt-get update "${apt_common[@]}"
+            # 若存在上次异常中断遗留的 dpkg 事务且当前无活跃 dpkg/apt 进程，尝试无交互自愈
+            if [ -d /var/lib/dpkg/updates ] && [ -n "$(ls -A /var/lib/dpkg/updates 2>/dev/null)" ]; then
+                if ! (command -v pgrep >/dev/null 2>&1 && { pgrep -x dpkg >/dev/null 2>&1 || pgrep -x apt-get >/dev/null 2>&1 || pgrep -x apt >/dev/null 2>&1; }); then
+                    _warn "检测到未完成的 dpkg 事务残留，正在尝试无交互修复..."
+                    _with_timeout 60 env "${apt_env[@]}" dpkg --configure -a --force-confdef --force-confold </dev/null >/dev/null 2>&1 || true
+                fi
             fi
-            _with_timeout "$SB_INSTALL_TIMEOUT" env DEBIAN_FRONTEND=noninteractive apt-get install -y "${apt_common[@]}" $mapped || {
+            if [ ! -d "/var/lib/apt/lists" ] || [ "$(ls -A /var/lib/apt/lists/ 2>/dev/null | wc -l | tr -cd '0-9')" -le 1 ]; then
+                _with_timeout "$SB_INSTALL_TIMEOUT" env "${apt_env[@]}" apt-get update "${apt_common[@]}" </dev/null
+            fi
+            _with_timeout "$SB_INSTALL_TIMEOUT" env "${apt_env[@]}" apt-get install -y --no-install-recommends "${apt_common[@]}" $mapped </dev/null || {
                 _warn "首次 apt install 失败，执行一次 update 后重试。"
-                _with_timeout "$SB_INSTALL_TIMEOUT" env DEBIAN_FRONTEND=noninteractive apt-get update "${apt_common[@]}"
-                _with_timeout "$SB_INSTALL_TIMEOUT" env DEBIAN_FRONTEND=noninteractive apt-get install -y "${apt_common[@]}" $mapped
+                _with_timeout "$SB_INSTALL_TIMEOUT" env "${apt_env[@]}" apt-get update "${apt_common[@]}" </dev/null
+                _with_timeout "$SB_INSTALL_TIMEOUT" env "${apt_env[@]}" apt-get install -y --no-install-recommends "${apt_common[@]}" $mapped </dev/null
             }
             ;;
         dnf)
@@ -1740,7 +1758,125 @@ export DISTRO_FAMILY="$(_detect_distro_family)"
 export PKG_MANAGER="$(_detect_pkg_manager)"
 _detect_init_system
 
-export -f _portable_base64_encode _portable_copy_mode _portable_rand_int _portable_is_pid_running_cmd _portable_logger _systemd_version _with_timeout _with_timeout_label _download_file _assert_supported_os _detect_distro _detect_supported_distro _detect_distro_family _detect_pkg_manager _get_os_pretty_name _cpu_count _file_size_bytes _is_systemd_usable _is_openrc_usable _detect_run_dir _info _success _warn _warning _error _url_encode _url_decode _get_random_sni _ss_base64_encode _get_public_ip _detect_init_system _check_port_occupied _fix_selinux_context _refresh_ca_certificates _fw_open_port _nft_hop_ensure_table _nft_hop_delete_by_comment _nft_hop_add _nft_hop_save _save_iptables_rules _sync_system_time _is_container_environment _release_install_cache _atomic_modify_json _atomic_modify_json_arg _atomic_modify_yaml _manage_service _alpine_release_branch _alpine_current_repo_bases _alpine_candidate_repo_bases _alpine_write_repositories _alpine_prepare_repositories _map_pkg_name _pkg_install _install_jq_fallback _detect_go_arch _detect_libc_type _get_proxy_field _add_node_to_yaml _remove_node_from_yaml _find_proxy_name _get_total_mem_mb _count_active_proxy_nodes _count_runtime_heavy_items _detect_runtime_mode _get_runtime_profile_value _print_runtime_profile _apply_connectivity_first_optimizations _get_cloudflared_gomem_limit _apply_low_mem_optimizations _refresh_dynamic_runtime_limits _warn_lowmem_for_heavy_protocol _apply_single_protocol_network_tuning _alpine_bootstrap_before_init _install_cli_shortcut _ensure_cron_available
+# 多引擎 ZIP 解压：优先复用系统已有工具 (unzip -> python3 -> busybox -> bsdtar -> 7z)，
+# 全部缺失时才回退安装 unzip，避免 Ubuntu 22.04 等机器为了解压 Xray 强跑 apt-get 卡死。
+_extract_zip_files() {
+    local zip_path="$1" dest_dir="$2"
+    shift 2
+    local entries=("$@")
+    local entry extracted_any=0
+
+    [ -f "$zip_path" ] || return 1
+    mkdir -p "$dest_dir" || return 1
+
+    # 1) 原生 unzip
+    if command -v unzip >/dev/null 2>&1; then
+        if [ "${#entries[@]}" -eq 0 ]; then
+            unzip -qo "$zip_path" -d "$dest_dir" >/dev/null 2>&1 && return 0
+        else
+            for entry in "${entries[@]}"; do
+                if unzip -p "$zip_path" "$entry" > "${dest_dir}/$(basename "$entry")" 2>/dev/null && [ -s "${dest_dir}/$(basename "$entry")" ]; then
+                    extracted_any=1
+                else
+                    rm -f "${dest_dir}/$(basename "$entry")"
+                fi
+            done
+            [ "$extracted_any" -eq 1 ] && return 0
+        fi
+    fi
+
+    # 2) Python 3 标准库 zipfile (Ubuntu 22.04 / RHEL / Debian 等默认自带)
+    if command -v python3 >/dev/null 2>&1 && python3 -c 'import zipfile' >/dev/null 2>&1; then
+        if python3 - "$zip_path" "$dest_dir" "${entries[@]}" <<'PY_UNZIP'
+import os
+import sys
+import zipfile
+from pathlib import Path
+
+zip_path = sys.argv[1]
+dest_dir = Path(sys.argv[2]).resolve()
+entries = sys.argv[3:]
+extracted = 0
+
+with zipfile.ZipFile(zip_path, "r") as zf:
+    if not entries:
+        for info in zf.infolist():
+            target = (dest_dir / info.filename).resolve()
+            if dest_dir != target and dest_dir not in target.parents:
+                continue
+            zf.extract(info, dest_dir)
+            extracted += 1
+    else:
+        names = set(zf.namelist())
+        for name in entries:
+            if name not in names:
+                continue
+            out = dest_dir / os.path.basename(name)
+            with zf.open(name, "r") as src, open(out, "wb") as dst:
+                dst.write(src.read())
+            extracted += 1
+
+sys.exit(0 if extracted > 0 else 1)
+PY_UNZIP
+        then
+            return 0
+        fi
+    fi
+
+    # 3) BusyBox unzip (Alpine 等精简系统默认自带)
+    if command -v busybox >/dev/null 2>&1 && busybox unzip -h >/dev/null 2>&1; then
+        if [ "${#entries[@]}" -eq 0 ]; then
+            busybox unzip -o "$zip_path" -d "$dest_dir" >/dev/null 2>&1 && return 0
+        else
+            for entry in "${entries[@]}"; do
+                if busybox unzip -o "$zip_path" "$entry" -d "$dest_dir" >/dev/null 2>&1 && [ -s "${dest_dir}/$(basename "$entry")" ]; then
+                    extracted_any=1
+                fi
+            done
+            [ "$extracted_any" -eq 1 ] && return 0
+        fi
+    fi
+
+    # 4) bsdtar / 7z
+    if command -v bsdtar >/dev/null 2>&1; then
+        if [ "${#entries[@]}" -eq 0 ]; then
+            bsdtar -xf "$zip_path" -C "$dest_dir" >/dev/null 2>&1 && return 0
+        else
+            bsdtar -xf "$zip_path" -C "$dest_dir" "${entries[@]}" >/dev/null 2>&1 && return 0
+        fi
+    fi
+    if command -v 7z >/dev/null 2>&1; then
+        if [ "${#entries[@]}" -eq 0 ]; then
+            7z x -y -o"$dest_dir" "$zip_path" >/dev/null 2>&1 && return 0
+        else
+            7z e -y -o"$dest_dir" "$zip_path" "${entries[@]}" >/dev/null 2>&1 && return 0
+        fi
+    fi
+
+    # 5) 最终兜底：系统无任何可用解压工具时，才尝试安装 unzip
+    if ! command -v unzip >/dev/null 2>&1; then
+        _info "未检测到 unzip/python3/busybox 解压能力，正在按需安装 unzip..."
+        _pkg_install unzip || return 1
+    fi
+    if command -v unzip >/dev/null 2>&1; then
+        if [ "${#entries[@]}" -eq 0 ]; then
+            unzip -qo "$zip_path" -d "$dest_dir"
+        else
+            for entry in "${entries[@]}"; do
+                if unzip -p "$zip_path" "$entry" > "${dest_dir}/$(basename "$entry")" 2>/dev/null && [ -s "${dest_dir}/$(basename "$entry")" ]; then
+                    extracted_any=1
+                else
+                    rm -f "${dest_dir}/$(basename "$entry")"
+                fi
+            done
+            [ "$extracted_any" -eq 1 ]
+        fi
+    else
+        return 1
+    fi
+}
+
+export -f _portable_base64_encode _portable_copy_mode _portable_rand_int _portable_is_pid_running_cmd _portable_logger _systemd_version _with_timeout _with_timeout_label _download_file _assert_supported_os _detect_distro _detect_supported_distro _detect_distro_family _detect_pkg_manager _get_os_pretty_name _cpu_count _file_size_bytes _is_systemd_usable _is_openrc_usable _detect_run_dir _info _success _warn _warning _error _url_encode _url_decode _get_random_sni _ss_base64_encode _get_public_ip _detect_init_system _check_port_occupied _fix_selinux_context _refresh_ca_certificates _fw_open_port _nft_hop_ensure_table _nft_hop_delete_by_comment _nft_hop_add _nft_hop_save _save_iptables_rules _sync_system_time _is_container_environment _release_install_cache _atomic_modify_json _atomic_modify_json_arg _atomic_modify_yaml _manage_service _alpine_release_branch _alpine_current_repo_bases _alpine_candidate_repo_bases _alpine_write_repositories _alpine_prepare_repositories _map_pkg_name _pkg_install _install_jq_fallback _extract_zip_files _detect_go_arch _detect_libc_type _get_proxy_field _add_node_to_yaml _remove_node_from_yaml _find_proxy_name _get_total_mem_mb _count_active_proxy_nodes _count_runtime_heavy_items _detect_runtime_mode _get_runtime_profile_value _print_runtime_profile _apply_connectivity_first_optimizations _get_cloudflared_gomem_limit _apply_low_mem_optimizations _refresh_dynamic_runtime_limits _warn_lowmem_for_heavy_protocol _apply_single_protocol_network_tuning _alpine_bootstrap_before_init _install_cli_shortcut _ensure_cron_available
 
 export DEFAULT_SNI="$(_get_random_sni)"
 export MAIN_SCRIPT_PATH="${SELF_SCRIPT_PATH}"
@@ -6309,9 +6445,6 @@ _do_update_xray() {
     local is_first_install=false
     [ ! -f "$xray_bin" ] && is_first_install=true
 
-    # 确保 unzip 可用
-    command -v unzip &>/dev/null || _pkg_install unzip
-
     local go_arch xray_arch=""
     go_arch=$(_detect_go_arch)
     case "$go_arch" in
@@ -6334,7 +6467,7 @@ _do_update_xray() {
         return 1
     fi
 
-    if ! unzip -qo "$tmp_zip" -d "$tmp_dir"; then
+    if ! _extract_zip_files "$tmp_zip" "$tmp_dir" xray geoip.dat geosite.dat || [ ! -s "${tmp_dir}/xray" ]; then
         _error "Xray 解压失败！"
         rm -rf "$tmp_dir"
         return 1
