@@ -59,7 +59,7 @@ fi
 set -o pipefail
 
 # ==============================================================================
-# vps_harden.sh — 全 Linux VPS 初始化安全加固与网络/系统优化脚本（v1.1.0）
+# vps_harden.sh — 全 Linux VPS 初始化安全加固与网络/系统优化脚本（v1.2.0）
 # 模式:
 #   apply          （默认）按 0→14 安全顺序执行完整加固（两阶段防锁死 SSH）
 #   audit          仅执行 0+1 只读环境侦测与安全基线审计（零修改）
@@ -69,7 +69,7 @@ set -o pipefail
 #   report         输出最近一次验收对比表
 # ==============================================================================
 
-VH_VERSION="1.1.0"
+VH_VERSION="1.2.0"
 VH_BACKUP_ROOT="/var/backups/vps_harden"
 VH_STATE_DIR="/var/lib/vps_harden"
 VH_STATE_FILE="${VH_STATE_DIR}/state.env"
@@ -87,6 +87,8 @@ NON_INTERACTIVE=0
 TARGET_SSH_USER=""
 REQUESTED_SSH_PORT=""
 ALLOW_PORTS=""
+AUTO_ALLOW_LISTENING=1
+STEP_PROMPT=1
 TARGET_TIMEZONE="Asia/Shanghai"
 SKIP_NTP=0
 SKIP_UPDATE=0
@@ -258,6 +260,38 @@ _prompt_line() {
     IFS= read -r ans </dev/tty || ans=""
     ans="${ans%$'\r'}"
     printf '%s' "${ans:-$default_val}"
+}
+
+_ask_step() {
+    # 参数: 编号 简短标题 通俗说明 默认(y|n)
+    local num="$1" title="$2" desc="$3" def="${4:-y}" ans=""
+    if [ "$NON_INTERACTIVE" -eq 1 ] || [ "$STEP_PROMPT" -eq 0 ] || [ "$DRY_RUN" -eq 1 ] || [ ! -r /dev/tty ]; then
+        return 0
+    fi
+    printf '\n%b----------------------------------------------------------------%b\n' "$CYAN" "$NC" >&2
+    printf '%b[步骤 %s/14]%b %s\n' "$BOLD" "$num" "$NC" "$title" >&2
+    printf '  说明：%s\n' "$desc" >&2
+    local hint="[Y/n/q]"
+    [ "$def" = "n" ] && hint="[y/N/q]"
+    printf '%b[询问]%b 是否执行此项优化？（y=执行，n=跳过，q=中止退出）%s: ' "$YELLOW" "$NC" "$hint" >&2
+    IFS= read -r ans </dev/tty || ans=""
+    ans="${ans%$'\r'}"
+    [ -z "$ans" ] && ans="$def"
+    case "$ans" in
+        y|Y|yes|YES|Yes) return 0 ;;
+        q|Q|quit|QUIT|exit)
+            _log_warn "你已选择中止执行。"
+            if [ -n "$VH_BACKUP_DIR" ] && [ -d "$VH_BACKUP_DIR" ]; then
+                _log_info "若前面步骤已做改动，可随时回滚：sh \"$0\" rollback \"${VH_BACKUP_DIR}\""
+            fi
+            exit 0
+            ;;
+        *)
+            _log_info "已按你的选择跳过第 ${num} 项：${title}"
+            _report_record "${num}. ${title}" "未执行" "用户选择跳过" "已跳过"
+            return 1
+            ;;
+    esac
 }
 
 _should_run_step() {
@@ -467,13 +501,79 @@ _abort_with_rollback() {
     exit 1
 }
 
+_list_backups() {
+    local ssh_bk="" ssh_ph="" idx=0 d fcnt n tags
+    if [ -f "$VH_STATE_FILE" ]; then
+        ssh_bk=$(awk -F= '$1=="SSH_BACKUP_DIR"{v=$2; gsub(/^'\''|'\''$/,"",v); print v; exit}' "$VH_STATE_FILE" 2>/dev/null || true)
+        ssh_ph=$(awk -F= '$1=="SSH_PHASE"{v=$2; gsub(/^'\''|'\''$/,"",v); print v; exit}' "$VH_STATE_FILE" 2>/dev/null || true)
+    fi
+    if [ ! -d "$VH_BACKUP_ROOT" ]; then
+        echo "（当前尚无任何备份记录：${VH_BACKUP_ROOT} 不存在）"
+        return 1
+    fi
+    if [ ! -r "$VH_BACKUP_ROOT" ] || [ ! -x "$VH_BACKUP_ROOT" ]; then
+        echo "（无权读取 ${VH_BACKUP_ROOT}，请使用 root/sudo 运行 rollback --list）"
+        return 1
+    fi
+    local dirs=()
+    while IFS= read -r d; do
+        [ -d "$d" ] && dirs+=("$d")
+    done < <(ls -1dr "${VH_BACKUP_ROOT}"/* 2>/dev/null || true)
+    if [ "${#dirs[@]}" -eq 0 ]; then
+        echo "（当前尚无任何备份记录）"
+        return 1
+    fi
+    echo "可用历史备份（从新到旧）："
+    for d in "${dirs[@]}"; do
+        idx=$((idx + 1))
+        fcnt=0
+        if [ -r "${d}/backed_files.list" ]; then
+            n=$(wc -l < "${d}/backed_files.list" 2>/dev/null | tr -cd '0-9')
+            fcnt=$(( fcnt + ${n:-0} ))
+        fi
+        if [ -r "${d}/created_files.list" ]; then
+            n=$(wc -l < "${d}/created_files.list" 2>/dev/null | tr -cd '0-9')
+            fcnt=$(( fcnt + ${n:-0} ))
+        fi
+        tags=""
+        [ -d "${d}/fw" ] && tags="${tags} 防火墙快照"
+        [ "$d" = "$ssh_bk" ] && [ "$ssh_ph" = "a" ] && tags="${tags} [SSH待收口原始备份]"
+        [ "$d" = "$ssh_bk" ] && [ "$ssh_ph" = "b" ] && tags="${tags} [SSH已收口备份]"
+        printf '  [%d] %s  (%s 项文件记录%s)\n' "$idx" "$d" "$fcnt" "$tags"
+    done
+    return 0
+}
+
 _do_rollback() {
     local target="${1:-}"
+    if [ "$target" = "list" ] || [ "$target" = "--list" ]; then
+        _list_backups || return 0
+        return 0
+    fi
+    if [ -z "$target" ] && [ "$VH_ROLLING_BACK" -eq 0 ] && [ "$NON_INTERACTIVE" -eq 0 ] && [ "$DRY_RUN" -eq 0 ] && [ -r /dev/tty ]; then
+        local dirs=() d pick=""
+        while IFS= read -r d; do
+            [ -d "$d" ] && dirs+=("$d")
+        done < <(ls -1dr "${VH_BACKUP_ROOT}"/* 2>/dev/null || true)
+        if [ "${#dirs[@]}" -gt 0 ]; then
+            _list_backups || return 1
+            pick=$(_prompt_line "请输入要回滚的备份编号（1-${#dirs[@]}，回车选最新 [1]，输入 q 取消）" "1")
+            case "$pick" in
+                q|Q|quit|exit) _log_info "已取消回滚。"; return 0 ;;
+            esac
+            if _is_int "$pick" && [ "$pick" -ge 1 ] && [ "$pick" -le "${#dirs[@]}" ]; then
+                target="${dirs[$((pick - 1))]}"
+            else
+                _log_err "无效编号: ${pick}"
+                return 1
+            fi
+        fi
+    fi
     if [ -z "$target" ] && [ -f "${VH_STATE_DIR}/latest_backup" ]; then
         target=$(tr -d '\r\n' < "${VH_STATE_DIR}/latest_backup" 2>/dev/null || true)
     fi
     if [ -z "$target" ] || [ ! -d "$target" ]; then
-        _log_err "未找到有效备份目录（参数: ${target:-空}）。请查看 ${VH_BACKUP_ROOT}/"
+        _log_err "未找到有效备份目录（参数: ${target:-空}）。可用 rollback --list 查看 ${VH_BACKUP_ROOT}/"
         return 1
     fi
     _log_section "执行回滚：${target}"
@@ -1112,30 +1212,30 @@ _fw_persist_iptables() {
 
 _fw_open_port() {
     local port="$1" proto="${2:-tcp}"
+    # 统一支持单端口与 start-end / start:end 端口段
+    local dash_port="${port//:/-}" colon_port="${port//-/:}"
     [ "$DRY_RUN" -eq 1 ] && return 0
     case "$FW_TYPE" in
         firewalld)
-            firewall-cmd --permanent --zone="$FW_ZONE" --add-port="${port}/${proto}" >/dev/null || return 1
+            firewall-cmd --permanent --zone="$FW_ZONE" --add-port="${dash_port}/${proto}" >/dev/null || return 1
             ;;
         ufw)
-            local uport="${port//-/:}"
-            ufw allow "${uport}/${proto}" >/dev/null || return 1
+            ufw allow "${colon_port}/${proto}" >/dev/null || return 1
             ;;
         nftables)
             if command -v nft >/dev/null 2>&1 && nft list table inet vps_harden >/dev/null 2>&1; then
-                nft add rule inet vps_harden input "$proto" dport "$port" accept >/dev/null 2>&1 || return 1
+                nft add rule inet vps_harden input "$proto" dport "$dash_port" accept >/dev/null 2>&1 || return 1
                 _fw_persist_nft_table
             fi
             ;;
         iptables)
-            local iport="${port//-/:}"
             if command -v iptables >/dev/null 2>&1; then
-                iptables -C INPUT -p "$proto" --dport "$iport" -j ACCEPT >/dev/null 2>&1 || \
-                    iptables -I INPUT 1 -p "$proto" --dport "$iport" -j ACCEPT >/dev/null || return 1
+                iptables -C INPUT -p "$proto" --dport "$colon_port" -j ACCEPT >/dev/null 2>&1 || \
+                    iptables -I INPUT 1 -p "$proto" --dport "$colon_port" -j ACCEPT >/dev/null || return 1
             fi
             if command -v ip6tables >/dev/null 2>&1; then
-                ip6tables -C INPUT -p "$proto" --dport "$iport" -j ACCEPT >/dev/null 2>&1 || \
-                    ip6tables -I INPUT 1 -p "$proto" --dport "$iport" -j ACCEPT >/dev/null 2>&1 || true
+                ip6tables -C INPUT -p "$proto" --dport "$colon_port" -j ACCEPT >/dev/null 2>&1 || \
+                    ip6tables -I INPUT 1 -p "$proto" --dport "$colon_port" -j ACCEPT >/dev/null 2>&1 || true
             fi
             _fw_persist_iptables
             ;;
@@ -1414,13 +1514,7 @@ _step1_audit() {
     fi
 
     _report_record "1. 安全基线只读审计" "待核查" "公钥 ${key_count} 条 / 计划任务文件 ${cron_hits} 处" "已输出明细供复核"
-    if [ "$MODE" = "apply" ] && [ "$NON_INTERACTIVE" -eq 0 ] && [ "$DRY_RUN" -eq 0 ]; then
-        echo ""
-        if ! _prompt_yn "已核对上方审计信息（无未知异常公钥/后门服务/可疑端口），继续执行加固吗？" "y"; then
-            _log_warn "已按要求中止，未修改任何系统文件。"
-            exit 0
-        fi
-    fi
+    # 交互模式下后续每一步都会单独询问是否执行，不再在此处重复拦截
 }
 
 # ==============================================================================
@@ -1962,6 +2056,185 @@ _parse_allow_ports() {
     printf '%s' "$1" | tr ',; ' '\n\n\n' | awk 'NF>0'
 }
 
+_is_loopback_addr() {
+    local a="$1"
+    a="${a#\[}"; a="${a%\]}"; a="${a%%%*}"; a="${a,,}"
+    case "$a" in
+        127.*|::ffff:127.*|::1|0:0:0:0:0:0:0:1|localhost) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+_hex_to_is_loopback() {
+    local hx="${1^^}"
+    case "$hx" in
+        *7F)
+            [ "${#hx}" -eq 8 ] && return 0 ;;
+        00000000000000000000000001000000) return 0 ;;
+        0000000000000000FFFF0000*7F) return 0 ;;
+    esac
+    return 1
+}
+
+_discover_public_listening_ports() {
+    # 输入: 需排除的 SSH 端口（逗号或空格分隔，仅排除 TCP）
+    # 输出每行: PORT_SPEC<TAB>PROTO<TAB>SOURCE（PORT_SPEC 统一用连字符表示范围，如 20000-50000）
+    local excl_csv="${1:-}" raw=""
+    local excl_space=" $(printf '%s' "$excl_csv" | tr ',' ' ') "
+
+    if command -v ss >/dev/null 2>&1; then
+        local rt ru
+        rt=$( (ss -lntp 2>/dev/null || ss -lnt 2>/dev/null) | awk '
+            NR>1 && NF>=4 {
+                proc="-"
+                if (match($0, /\(\("[^"]+"/)) proc=substr($0, RSTART+3, RLENGTH-4)
+                print "tcp\t"$4"\t"proc
+            }
+        ' || true)
+        ru=$( (ss -lnup 2>/dev/null || ss -lnu 2>/dev/null) | awk '
+            NR>1 && NF>=4 {
+                proc="-"
+                if (match($0, /\(\("[^"]+"/)) proc=substr($0, RSTART+3, RLENGTH-4)
+                print "udp\t"$4"\t"proc
+            }
+        ' || true)
+        raw="${rt}"$'\n'"${ru}"
+    elif command -v netstat >/dev/null 2>&1; then
+        raw=$( (netstat -tulpn 2>/dev/null || netstat -tuln 2>/dev/null) | awk '
+            $1 ~ /^(tcp|udp)/ {
+                proto = substr($1, 1, 3)
+                proc = ($7 != "" && $7 != "-") ? $7 : "-"
+                sub(/^[0-9]+\//, "", proc)
+                print proto "\t" $4 "\t" proc
+            }
+        ' || true)
+    else
+        # 极端精简环境回退读 /proc/net
+        local pf pr
+        for pr in tcp udp; do
+            for pf in "/proc/net/${pr}" "/proc/net/${pr}6"; do
+                [ -r "$pf" ] || continue
+                local chunk
+                chunk=$(awk -v p="$pr" 'NR>1 && (p=="udp" || $4=="0A"){
+                    split($2, a, ":"); print p "\tHEX:" a[1] ":" a[2] "\tproc"
+                }' "$pf" 2>/dev/null || true)
+                raw="${raw}"$'\n'"${chunk}"
+            done
+        done
+    fi
+
+    local out="" proto addr proc port ip_part
+    while IFS=$'\t' read -r proto addr proc || [ -n "$addr" ]; do
+        [ -n "$addr" ] || continue
+        case "$proto" in tcp|udp) ;; *) continue ;; esac
+        if [[ "$addr" == HEX:* ]]; then
+            local rest="${addr#HEX:}" hx_ip="${rest%%:*}" hx_p="${rest##*:}"
+            _hex_to_is_loopback "$hx_ip" && continue
+            port=$(( 16#${hx_p} ))
+        else
+            port="${addr##*:}"
+            ip_part="${addr%:*}"
+            _is_loopback_addr "$ip_part" && continue
+        fi
+        _is_valid_port "$port" || continue
+        if [ "$proto" = "tcp" ]; then
+            case "$excl_space" in *" ${port} "*) continue ;; esac
+        fi
+        [ -z "$proc" ] && proc="service"
+        out="${out}${port}"$'\t'"${proto}"$'\t'"${proc}"$'\n'
+    done <<< "$raw"
+
+    # 扫描八合一 / Hysteria2 常用的 iptables/ip6tables NAT PREROUTING 重定向端口或端口段
+    local ipt rules line rproto rport
+    for ipt in iptables ip6tables; do
+        command -v "$ipt" >/dev/null 2>&1 || continue
+        rules=$("$ipt" -t nat -S PREROUTING 2>/dev/null || true)
+        while IFS= read -r line || [ -n "$line" ]; do
+            case "$line" in
+                *"-j REDIRECT"*|*"-j DNAT"*)
+                    rproto=$(printf '%s\n' "$line" | sed -nE 's/.*-p[[:space:]]+(tcp|udp).*/\1/p')
+                    [ -z "$rproto" ] && continue
+                    rport=$(printf '%s\n' "$line" | sed -nE 's/.*--dport[[:space:]]+([0-9]+(:[0-9]+)?).*/\1/p')
+                    if [ -n "$rport" ]; then
+                        rport="${rport//:/-}"
+                        out="${out}${rport}"$'\t'"${rproto}"$'\t'"nat-redirect"$'\n'
+                    fi
+                    local mports mp
+                    mports=$(printf '%s\n' "$line" | sed -nE 's/.*--dports[[:space:]]+([0-9:,]+).*/\1/p')
+                    if [ -n "$mports" ]; then
+                        for mp in $(printf '%s' "$mports" | tr ',' ' '); do
+                            mp="${mp//:/-}"
+                            out="${out}${mp}"$'\t'"${rproto}"$'\t'"nat-redirect"$'\n'
+                        done
+                    fi
+                    ;;
+            esac
+        done <<< "$rules"
+    done
+
+    # 扫描 nftables nat prerouting 中的 redirect / dnat 端口段
+    if command -v nft >/dev/null 2>&1; then
+        local nft_hits
+        nft_hits=$(nft list ruleset 2>/dev/null | awk '
+            /(redirect|dnat)[[:space:]]+to/ && /(tcp|udp)[[:space:]]+dport/ {
+                pr = ($0 ~ /udp[[:space:]]+dport/) ? "udp" : "tcp"
+                line = $0
+                if (match(line, /(tcp|udp)[[:space:]]+dport[[:space:]]+\{[^}]+\}/)) {
+                    seg = substr(line, RSTART, RLENGTH)
+                    sub(/^.*\{/, "", seg); sub(/\}.*$/, "", seg)
+                    n = split(seg, arr, ",")
+                    for (i=1; i<=n; i++) {
+                        gsub(/[[:space:]]+/, "", arr[i])
+                        if (arr[i] ~ /^[0-9]+(-[0-9]+)?$/) print arr[i] "\t" pr "\tnft-redirect"
+                    }
+                } else if (match(line, /(tcp|udp)[[:space:]]+dport[[:space:]]+[0-9]+(-[0-9]+)?/)) {
+                    seg = substr(line, RSTART, RLENGTH)
+                    sub(/^.*dport[[:space:]]+/, "", seg)
+                    print seg "\t" pr "\tnft-redirect"
+                }
+            }
+        ' || true)
+        [ -n "$nft_hits" ] && out="${out}${nft_hits}"$'\n'
+    fi
+
+    # 合并同 port+proto 的来源描述并按协议排序去重
+    printf '%s' "$out" | awk -F'\t' '
+        NF>=2 && $1 ~ /^[0-9]+(-[0-9]+)?$/ && ($2=="tcp" || $2=="udp") {
+            k = $2 "\t" $1
+            src = ($3 != "" ? $3 : "service")
+            if (!(k in srcs)) { srcs[k] = src; order[++n] = k }
+            else if (index("," srcs[k] ",", "," src ",") == 0) { srcs[k] = srcs[k] "," src }
+        }
+        END {
+            for (i=1; i<=n; i++) {
+                k = order[i]; split(k, a, "\t")
+                print a[2] "\t" a[1] "\t" srcs[k]
+            }
+        }
+    ' | sort -t$'\t' -k2,2 -k1,1n
+}
+
+_merge_nft_port_specs() {
+    # 输入: 空白分隔的 port 或 start-end 列表；输出: 合并去重后的逗号分隔 nft 集合（防 conflicting intervals）
+    printf '%s\n' "$@" | awk '
+        NF && $0 ~ /^[0-9]+(-[0-9]+)?$/ {
+            if (index($0, "-") > 0) { split($0, a, "-"); s=a[1]+0; e=a[2]+0 }
+            else { s=$0+0; e=s }
+            if (s > e) { t=s; s=e; e=t }
+            if (s >= 1 && e <= 65535) print s " " e
+        }
+    ' | sort -n -k1,1 -k2,2 | awk '
+        NR==1 { cs=$1; ce=$2; next }
+        {
+            if ($1 <= ce + 1) { if ($2 > ce) ce = $2 }
+            else { printf "%s%s", (out?", ":""), (cs==ce ? cs : cs"-"ce); out=1; cs=$1; ce=$2 }
+        }
+        END {
+            if (NR>0) printf "%s%s", (out?", ":""), (cs==ce ? cs : cs"-"ce)
+        }
+    '
+}
+
 _step7_firewall() {
     _log_section "7. 防火墙自适应配置"
     if [ "$IS_CONTAINER" -eq 1 ]; then
@@ -1990,9 +2263,42 @@ _step7_firewall() {
     fi
     [ "${#ssh_ports[@]}" -eq 0 ] && ssh_ports=("22")
 
-    local extra_ports="$ALLOW_PORTS"
-    if [ -z "$extra_ports" ] && [ "$NON_INTERACTIVE" -eq 0 ] && [ "$DRY_RUN" -eq 0 ]; then
-        extra_ports=$(_prompt_line "除 SSH (${ssh_ports[*]}) 外，是否放行业务端口？（如 80/tcp,443/tcp，回车跳过）" "")
+    local ssh_excl_csv
+    ssh_excl_csv=$(printf '%s\n' "${ssh_ports[@]}" | _csv_join)
+    local auto_ports_raw="" auto_list="" lp lpr lsrc
+    if [ "$AUTO_ALLOW_LISTENING" -eq 1 ]; then
+        auto_ports_raw=$(_discover_public_listening_ports "$ssh_excl_csv")
+        if [ -n "$auto_ports_raw" ]; then
+            echo "检测到以下非 SSH 公网监听 / NAT 重定向端口（含八合一节点与跳跃端口段）："
+            while IFS=$'\t' read -r lp lpr lsrc || [ -n "$lp" ]; do
+                [ -n "$lp" ] || continue
+                printf '  - %s/%s  (%s)\n' "$lp" "$lpr" "$lsrc"
+                auto_list="${auto_list:+${auto_list},}${lp}/${lpr}"
+            done <<< "$auto_ports_raw"
+            _log_info "默认策略：将自动放行以上全部端口，以免打断现有业务/代理节点（可用 --no-auto-allow-listening 关闭）。"
+        else
+            _log_info "未检测到除 SSH 外的其他公网监听或 NAT 重定向端口。"
+        fi
+    fi
+
+    local extra_ports=""
+    if [ "$NON_INTERACTIVE" -eq 0 ] && [ "$DRY_RUN" -eq 0 ]; then
+        if [ -n "$auto_list" ]; then
+            local extra_in
+            extra_in=$(_prompt_line "已计划自动放行上方端口。如需额外补充（如 80/tcp,443/tcp）请直接输入，或输入 none 取消自动放行，回车按默认执行" "$ALLOW_PORTS")
+            if [ "${extra_in,,}" = "none" ]; then
+                auto_list=""
+                extra_ports="$ALLOW_PORTS"
+            else
+                extra_ports="${auto_list}${extra_in:+,${extra_in}}"
+            fi
+        else
+            local manual_in
+            manual_in=$(_prompt_line "除 SSH (${ssh_ports[*]}) 外，是否额外放行业务端口？（如 80/tcp,443/tcp，回车跳过）" "$ALLOW_PORTS")
+            extra_ports="$manual_in"
+        fi
+    else
+        extra_ports="${auto_list}${ALLOW_PORTS:+${auto_list:+,}${ALLOW_PORTS}}"
     fi
 
     local before_fw="$FW_TYPE" chosen_fw="$FW_TYPE"
@@ -2008,9 +2314,23 @@ _step7_firewall() {
 
     [ "$chosen_fw" = "none" ] && { _report_record "7. 系统防火墙" "$before_fw" "无可用组件" "已跳过"; return 0; }
 
+    # 统一归一化业务端口列表并精确去重（避免重复加规则与 nftables 集合冲突）
+    local uniq_extra=""
+    uniq_extra=$(_parse_allow_ports "$extra_ports" | awk '
+        NF {
+            p=$0; pr="tcp"
+            if (index(p, "/") > 0) { pr=tolower(substr(p, index(p,"/")+1)); p=substr(p, 1, index(p,"/")-1) }
+            gsub(/:/, "-", p)
+            if (p ~ /^[0-9]+(-[0-9]+)?$/ && (pr=="tcp" || pr=="udp")) {
+                k=p"/"pr
+                if (!(k in seen)) { seen[k]=1; print k }
+            }
+        }
+    ' | _csv_join)
+
     if [ "$DRY_RUN" -eq 1 ]; then
-        _log_info "[模拟] 防火墙=${chosen_fw}，默认拒入站/允出站，先放行 SSH: ${ssh_ports[*]}，业务端口: ${extra_ports:-无}"
-        _report_record "7. 系统防火墙" "$before_fw" "模拟 ${chosen_fw} 放行 ${ssh_ports[*]}" "模拟模式"
+        _log_info "[模拟] 防火墙=${chosen_fw}，默认拒入站/允出站，先放行 SSH: ${ssh_ports[*]}，自动+补充业务端口: ${uniq_extra:-无}"
+        _report_record "7. 系统防火墙" "$before_fw" "模拟 ${chosen_fw} 放行 SSH(${ssh_ports[*]})${uniq_extra:+ + ${uniq_extra}}" "模拟模式"
         return 0
     fi
 
@@ -2026,11 +2346,9 @@ _step7_firewall() {
             for port in "${ssh_ports[@]}"; do
                 _fw_open_port "$port" tcp || _abort_with_rollback "UFW 放行 SSH 端口 ${port}/tcp 失败"
             done
-            for ep in $(_parse_allow_ports "$extra_ports"); do
-                port="${ep%%/*}"; proto="${ep##*/}"; [ "$port" = "$proto" ] && proto="tcp"
-                if [[ "$port" =~ ^[0-9]+([:-][0-9]+)?$ ]] && [[ "$proto" =~ ^(tcp|udp)$ ]]; then
-                    _fw_open_port "$port" "$proto" || _log_warn "UFW 放行业务端口失败: ${ep}"
-                fi
+            for ep in $(_parse_allow_ports "$uniq_extra"); do
+                port="${ep%%/*}"; proto="${ep##*/}"
+                _fw_open_port "$port" "$proto" || _log_warn "UFW 放行业务端口失败: ${ep}"
             done
             if [ "${SSH_PHASE:-none}" = "b" ]; then
                 for port in $(printf '%s' "$OLD_SSH_PORTS_SAVED" | tr ',' ' '); do
@@ -2052,11 +2370,9 @@ _step7_firewall() {
             for port in "${ssh_ports[@]}"; do
                 _fw_open_port "$port" tcp || _abort_with_rollback "firewalld 放行 SSH 端口 ${port}/tcp 失败"
             done
-            for ep in $(_parse_allow_ports "$extra_ports"); do
-                port="${ep%%/*}"; proto="${ep##*/}"; [ "$port" = "$proto" ] && proto="tcp"
-                if [[ "$port" =~ ^[0-9]+(-[0-9]+)?$ ]] && [[ "$proto" =~ ^(tcp|udp)$ ]]; then
-                    _fw_open_port "$port" "$proto" || _log_warn "firewalld 放行业务端口失败: ${ep}"
-                fi
+            for ep in $(_parse_allow_ports "$uniq_extra"); do
+                port="${ep%%/*}"; proto="${ep##*/}"
+                _fw_open_port "$port" "$proto" || _log_warn "firewalld 放行业务端口失败: ${ep}"
             done
             if [ "${SSH_PHASE:-none}" = "b" ]; then
                 for port in $(printf '%s' "$OLD_SSH_PORTS_SAVED" | tr ',' ' '); do
@@ -2072,15 +2388,14 @@ _step7_firewall() {
             local nft_dir="/etc/nftables.d" nft_file="${nft_dir}/vps-harden.nft"
             mkdir -p "$nft_dir"
             _backup_file "$nft_file"
-            local tcp_list="" udp_list=""
-            for port in "${ssh_ports[@]}"; do tcp_list="${tcp_list:+$tcp_list, }${port}"; done
-            for ep in $(_parse_allow_ports "$extra_ports"); do
-                port="${ep%%/*}"; proto="${ep##*/}"; [ "$port" = "$proto" ] && proto="tcp"
-                if [[ "$port" =~ ^[0-9]+(-[0-9]+)?$ ]]; then
-                    [ "$proto" = "udp" ] && udp_list="${udp_list:+$udp_list, }${port}" || tcp_list="${tcp_list:+$tcp_list, }${port}"
-                fi
+            local tcp_raw=("${ssh_ports[@]}") udp_raw=()
+            for ep in $(_parse_allow_ports "$uniq_extra"); do
+                port="${ep%%/*}"; proto="${ep##*/}"
+                [ "$proto" = "udp" ] && udp_raw+=("$port") || tcp_raw+=("$port")
             done
-            [ -z "$extra_ports" ] && _log_warn "提示：nftables vps_harden 表将以白名单 policy drop 收口入站；若需保留原有业务端口请用 --allow-ports 放行。"
+            local tcp_list udp_list=""
+            tcp_list=$(_merge_nft_port_specs "${tcp_raw[@]}")
+            [ "${#udp_raw[@]}" -gt 0 ] && udp_list=$(_merge_nft_port_specs "${udp_raw[@]}")
             cat > "$nft_file" <<EOF
 table inet vps_harden
 delete table inet vps_harden
@@ -2104,7 +2419,6 @@ EOF
             nft -f "$nft_file" || _abort_with_rollback "nftables 表加载失败"
             NFT_CREATED=1
             _write_rollback_meta
-            # 仅在 /etc/nftables.conf 中追加 include，不破坏已有表
             _backup_file /etc/nftables.conf
             if [ ! -f /etc/nftables.conf ]; then
                 printf '#!/usr/sbin/nft -f\ninclude "%s"\n' "$nft_file" > /etc/nftables.conf
@@ -2116,18 +2430,16 @@ EOF
             nft list table inet vps_harden 2>/dev/null | sed 's/^/  /' || true
             ;;
         iptables)
-            # 先插业务与 SSH 端口，再按逆序把 icmp / ESTABLISHED / lo 置顶，确保标准状态顺序：lo → established → icmp → SSH → 业务 → 原规则 → DROP
+            # 先插业务与 SSH 端口，再按逆序把 icmp / ESTABLISHED / lo 置顶，确保标准状态顺序
             local ipt
             for ipt in iptables ip6tables; do
                 command -v "$ipt" >/dev/null 2>&1 || continue
-                for ep in $(_parse_allow_ports "$extra_ports"); do
-                    port="${ep%%/*}"; proto="${ep##*/}"; [ "$port" = "$proto" ] && proto="tcp"
-                    if [[ "$port" =~ ^[0-9]+([:-][0-9]+)?$ ]] && [[ "$proto" =~ ^(tcp|udp)$ ]]; then
-                        local mp="${port//-/:}"
-                        "$ipt" -C INPUT -p "$proto" --dport "$mp" -j ACCEPT >/dev/null 2>&1 || \
-                            "$ipt" -I INPUT 1 -p "$proto" --dport "$mp" -j ACCEPT >/dev/null 2>&1 || \
-                            _log_warn "${ipt} 放行业务端口失败: ${ep}"
-                    fi
+                for ep in $(_parse_allow_ports "$uniq_extra"); do
+                    port="${ep%%/*}"; proto="${ep##*/}"
+                    local mp="${port//-/:}"
+                    "$ipt" -C INPUT -p "$proto" --dport "$mp" -j ACCEPT >/dev/null 2>&1 || \
+                        "$ipt" -I INPUT 1 -p "$proto" --dport "$mp" -j ACCEPT >/dev/null 2>&1 || \
+                        _log_warn "${ipt} 放行业务端口失败: ${ep}"
                 done
                 for port in "${ssh_ports[@]}"; do
                     "$ipt" -C INPUT -p tcp --dport "$port" -j ACCEPT >/dev/null 2>&1 || \
@@ -2150,7 +2462,7 @@ EOF
             ;;
     esac
     _write_rollback_meta
-    _report_record "7. 系统防火墙" "$before_fw" "${FW_TYPE}（放行 ${ssh_ports[*]}${extra_ports:+ + ${extra_ports}}）" "已启用默认拒入站"
+    _report_record "7. 系统防火墙" "$before_fw" "${FW_TYPE}（SSH ${ssh_ports[*]}${uniq_extra:+ + ${uniq_extra}}）" "已启用默认拒入站并放行现有监听"
 }
 
 # ==============================================================================
@@ -2870,12 +3182,15 @@ _usage() {
   audit           0+1 只读环境侦测与安全基线审计（零修改）
   confirm-ssh     本地独立实测「新端口+私钥」成功后，收口 SSH 并禁密码
   local-client    在本机电脑检查/生成 Ed25519、仅上传公钥、免密实测与配置片段
-  rollback [目录] 根据指定或最近一次备份目录完整回滚
+  rollback [目录|--list] 按指定、交互选择或最近备份目录完整回滚（--list 查看历史）
   report          输出最近一次验收对比表
 
 常用选项:
   --dry-run                    模拟预览全部步骤，不改任何文件
   --non-interactive, -y        非交互模式（仍保留无公钥不关密码/不关 22 防锁死）
+  --no-step-prompt             交互模式下跳过逐步「是否执行」询问（仍保留关键安全确认）
+  --auto-allow-listening       （默认）自动放行当前公网监听与 NAT/nft 重定向端口段
+  --no-auto-allow-listening    关闭自动放行，仅放行 SSH 与 --allow-ports 指定端口
   --ssh-user <user>            目标 SSH 登录用户（默认 SUDO_USER 或 root）
   --ssh-port <port>            指定高位 SSH 端口（默认随机 20000-60000 空闲端口）
   --pubkey-verified            声明已在本地实测免密登录成功
@@ -2920,10 +3235,13 @@ _parse_args() {
             --local-client|--client) MODE="local-client"; shift ;;
             --rollback)
                 MODE="rollback"; shift
-                [ "$#" -gt 0 ] && [[ "$1" != -* ]] && { ROLLBACK_TARGET="$1"; shift; }
+                [ "$#" -gt 0 ] && { [ "$1" = "--list" ] || [[ "$1" != -* ]]; } && { ROLLBACK_TARGET="$1"; shift; }
                 ;;
             --dry-run) DRY_RUN=1; shift ;;
             --non-interactive|-y) NON_INTERACTIVE=1; shift ;;
+            --no-step-prompt) STEP_PROMPT=0; shift ;;
+            --auto-allow-listening) AUTO_ALLOW_LISTENING=1; shift ;;
+            --no-auto-allow-listening) AUTO_ALLOW_LISTENING=0; shift ;;
             --ssh-user) _require_opt_val "$1" "${2:-}"; TARGET_SSH_USER="$2"; shift 2 ;;
             --ssh-port) _require_opt_val "$1" "${2:-}"; REQUESTED_SSH_PORT="$2"; shift 2 ;;
             --pubkey-verified) PUBKEY_VERIFIED=1; shift ;;
@@ -2948,7 +3266,7 @@ _parse_args() {
             -h|--help|help) _usage; exit 0 ;;
             -v|--version) echo "vps_harden.sh v${VH_VERSION}"; exit 0 ;;
             *)
-                if [ "$MODE" = "rollback" ] && [ -z "$ROLLBACK_TARGET" ]; then
+                if [ "$MODE" = "rollback" ] && [ -z "$ROLLBACK_TARGET" ] && { [ "$1" = "--list" ] || [[ "$1" != -* ]]; }; then
                     ROLLBACK_TARGET="$1"; shift
                 else
                     _log_err "未知参数: $1（使用 --help 查看用法）"
@@ -3013,24 +3331,29 @@ main() {
     _report_reset
     [ "$DRY_RUN" -eq 0 ] && _init_backup
 
-    _should_run_step 1  && _step1_audit
-    _should_run_step 2  && _step2_update_and_tools
-    _should_run_step 3  && _step3_timezone_ntp
-    _should_run_step 4  && _step4_ssh_pubkey
-    _should_run_step 5  && _step5_verify_key_gate
-    _should_run_step 6  && _step6_ssh_harden_phase_a
-    _should_run_step 7  && _step7_firewall
-    _should_run_step 8  && _step8_fail2ban
-    _should_run_step 9  && _step9_memory_swap
-    _should_run_step 10 && _step10_journald
-    _should_run_step 11 && _step11_bbr
-    _should_run_step 12 && _step12_tcp_tuning
-    _should_run_step 13 && _step13_unattended_upgrades
-    _should_run_step 14 && _step14_ip_check
+    _should_run_step 1  && _ask_step 1  "新鸡安全基线只读审计" "检查 authorized_keys 指纹、计划任务、自定义自启服务与监听端口（纯只读不改文件）" "y" && _step1_audit
+    _should_run_step 2  && _ask_step 2  "系统更新与基础工具安装" "使用 ${PKG_MGR} 非交互更新软件包，并补齐 curl/wget/git/htop/tmux/unzip/lsof/jq" "y" && _step2_update_and_tools
+    _should_run_step 3  && _ask_step 3  "时区与 NTP 时钟同步" "将时区设为 ${TARGET_TIMEZONE} 并启用 chrony 或 systemd-timesyncd（容器环境自动跳过校时）" "y" && _step3_timezone_ntp
+    _should_run_step 4  && _ask_step 4  "SSH 公钥检查与权限加固" "检查用户 ${TARGET_SSH_USER} 的 authorized_keys（绝不触碰或上传私钥）并收紧 700/600 权限" "y" && _step4_ssh_pubkey
+    _should_run_step 5  && _ask_step 5  "私钥免密实测硬闸门" "核验你是否已在本地实测免密登录成功，未通过前绝不修改 SSH 或禁密码" "y" && _step5_verify_key_gate
+    _should_run_step 6  && _ask_step 6  "修改高位 SSH 端口 + 禁密码" "两阶段过渡（先保留旧端口再加开 20000-60000 新端口），实测新端口成功后再收口禁密码" "y" && _step6_ssh_harden_phase_a
+    _should_run_step 7  && _ask_step 7  "防火墙自适应配置" "启用默认拒入站/允出站，自动放行 SSH 及当前公网监听/NAT 跳跃端口（含八合一节点）" "y" && _step7_firewall
+    _should_run_step 8  && _ask_step 8  "Fail2ban 防爆破" "安装并启用 [sshd] 防爆破（4 次失败封 2 小时，自动匹配当前 SSH 端口与防火墙后端）" "y" && _step8_fail2ban
+    _should_run_step 9  && _ask_step 9  "内存保底 (ZRAM/Swap)" "按当前内存 ${MEM_TOTAL_MB}MB / 余盘 ${DISK_AVAIL_MB}MB / Swap ${SWAP_TOTAL_MB}MB 自适应配置 ZRAM 或 /swapfile" "y" && _step9_memory_swap
+    _should_run_step 10 && _ask_step 10 "journald 日志容量限制" "限制系统日志最大 50M/100M 并保留 14 天，防止小盘爆盘" "y" && _step10_journald
+    _should_run_step 11 && _ask_step 11 "开启原生 BBR + fq" "内核支持时开启原生 BBR 拥塞控制与 fq 队列并持久化（不换魔改内核）" "y" && _step11_bbr
+    _should_run_step 12 && _ask_step 12 "TCP 跨国线路深度调优" "按内存 ${MEM_TOTAL_MB}MB 动态选择缓冲档位并开启 tcp_mtu_probing/slow_start_after_idle=0 等" "y" && _step12_tcp_tuning
+    _should_run_step 13 && _ask_step 13 "无人值守安全更新" "仅自动应用安全补丁、清理无用依赖，明确禁止半夜自动重启" "y" && _step13_unattended_upgrades
+    _should_run_step 14 && _ask_step 14 "公网 IP 纯净度体检" "只读查询 vpsding.com/check 汇总出口风险并附在线报告入口（不执行远端脚本）" "y" && _step14_ip_check
 
     _print_report
     _print_ssh_config_snippet "<你的VPS_IP>" "${ACTIVE_NEW_SSH_PORT:-${CURRENT_SSH_PORTS%%,*}}" "$TARGET_SSH_USER" "myvps"
-    [ "$DRY_RUN" -eq 0 ] && [ -n "$VH_BACKUP_DIR" ] && _log_ok "备份目录: ${VH_BACKUP_DIR}（回滚命令：bash \"$0\" rollback \"${VH_BACKUP_DIR}\"）"
+    if [ "$DRY_RUN" -eq 0 ] && [ -n "$VH_BACKUP_DIR" ]; then
+        echo ""
+        _log_ok "本次备份目录: ${VH_BACKUP_DIR}"
+        _log_info "查看历史备份: sh \"$0\" rollback --list"
+        _log_info "回滚本次改动: sh \"$0\" rollback \"${VH_BACKUP_DIR}\""
+    fi
 }
 
 main "$@"
