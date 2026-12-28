@@ -6,7 +6,7 @@
 - `advanced_relay.sh`：进阶中转与端口转发子脚本
 - `xray_manager.sh`：`Xray-core` 节点管理子脚本
 - `parser.sh`：第三方节点分享链接解析器
-- `vps_harden.sh`：全 Linux 新购 VPS 初始化安全加固与网络/系统优化面板（`v1.3.0`，快捷命令 **`vpsh`**，支持一键安装呼出、纯交互菜单、一键放行八合一端口与 NAT 跳跃段、交互式安全自更新及可选择历史的一键回滚）
+- `vps_harden.sh`：全 Linux 新购 VPS 初始化安全加固与网络/系统优化面板（`v1.3.1`，快捷命令 **`vpsh`**，支持一键安装呼出、纯交互菜单、一键放行八合一端口与 NAT 跳跃段、`vpsh disable-22` 禁用 22 端口、交互式安全自更新及多版本回滚）
 
 ---
 
@@ -62,7 +62,8 @@ vpsh allow-listening         # 一键自动放行全部公网监听 + NAT/nft �
 vpsh allow 80/tcp,443/both,20000-50000/udp   # 命令行一键放行指定端口或端口段
 vpsh apply                   # 执行 0→14 全流程加固（默认逐项询问）
 vpsh --dry-run               # 模拟预览全部步骤与动态计算参数（零修改）
-vpsh confirm-ssh             # 本地实测「新端口 + 私钥」登录后执行 Phase B 收口
+vpsh disable-22              # 测通高位端口后禁用 22 端口并关闭密码登录（等同 confirm-ssh，兼容手工双端口）
+vpsh confirm-ssh             # 同 disable-22：收口 SSH 至高位端口并更新 Fail2ban
 vpsh report                  # 查看最近一次验收对比表
 vpsh rollback --list         # 查看历史备份列表
 vpsh rollback                # 交互列出编号选择回滚到指定历史（也可直接传目录路径）

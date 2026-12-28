@@ -59,7 +59,7 @@ fi
 set -o pipefail
 
 # ==============================================================================
-# vps_harden.sh — 全 Linux VPS 初始化安全加固与网络/系统优化脚本（v1.3.0）
+# vps_harden.sh — 全 Linux VPS 初始化安全加固与网络/系统优化脚本（v1.3.1）
 # 模式:
 #   menu             （终端无参数默认）纯交互式编号主菜单面板（快捷命令: vpsh）
 #   apply            按 0→14 安全顺序执行完整加固（可逐项询问）
@@ -75,7 +75,7 @@ set -o pipefail
 #   update           交互式检查并安全更新脚本（校验哈希/语法/备份旧版）
 # ==============================================================================
 
-VH_VERSION="1.3.0"
+VH_VERSION="1.3.1"
 VH_SHORTCUT_NAME="vpsh"
 VH_SHORTCUT_PATH="/usr/local/bin/vpsh"
 VH_UPDATE_URL="${VH_UPDATE_URL:-https://raw.githubusercontent.com/pickarm/bash/main/vps_harden.sh}"
@@ -2069,7 +2069,7 @@ _step6_ssh_harden_phase_a() {
     sleep 1
     _port_in_use "$new_port" tcp || _abort_with_rollback "重载后未检测到新端口 ${new_port} 处于 LISTEN 状态"
 
-    _log_ok "Phase A 已生效：新端口 ${new_port} 已监听，旧端口 [${OLD_SSH_PORTS_SAVED}] 暂留作保险。"
+    _log_ok "高位新端口 ${new_port} 已监听！当前为双端口过渡（${OLD_SSH_PORTS_SAVED} + ${new_port}），旧端口（含 22）与密码登录暂未禁用。"
     echo ""
     echo "================================================================"
     echo "【防锁死关键一步】保持当前 SSH 窗口不要关！另开本地终端实测："
@@ -2078,15 +2078,17 @@ _step6_ssh_harden_phase_a() {
     echo ""
 
     if [ "$NON_INTERACTIVE" -eq 1 ]; then
-        _log_warn "非交互模式已安全停驻 Phase A；本地验证通过后运行：bash \"$0\" confirm-ssh"
-        _report_record "6. 高位 SSH 端口与禁密码" "端口 ${OLD_SSH_PORTS_SAVED}" "Phase A：${OLD_SSH_PORTS_SAVED},${new_port}" "待验证后执行 confirm-ssh"
+        _log_warn "非交互模式已安全停驻 Phase A（暂未禁用 ${OLD_SSH_PORTS_SAVED}）；本地验证新端口成功后运行：${VH_SHORTCUT_NAME} disable-22"
+        _report_record "6. 高位 SSH 端口与禁密码" "端口 ${OLD_SSH_PORTS_SAVED}" "Phase A：${OLD_SSH_PORTS_SAVED},${new_port}（暂留旧端口）" "验证后运行 ${VH_SHORTCUT_NAME} disable-22"
         return 0
     fi
-    if _prompt_yn "你已在另一个本地终端实测看到 NEW_PORT_OK 了吗？" "n"; then
+    if _prompt_yn "新端口 ${new_port} 已在另一终端免密登录成功了吗？输入 y 立即【禁用旧端口 ${OLD_SSH_PORTS_SAVED} + 关闭密码登录】（回车暂缓）" "n"; then
         _step6_ssh_harden_phase_b
+        _update_fail2ban_sshd_port "$ACTIVE_NEW_SSH_PORT"
     else
-        _log_warn "已安全停驻 Phase A；验证通过后运行：bash \"$0\" confirm-ssh"
-        _report_record "6. 高位 SSH 端口与禁密码" "端口 ${OLD_SSH_PORTS_SAVED}" "Phase A：${OLD_SSH_PORTS_SAVED},${new_port}" "待验证后收口"
+        _log_warn "已暂留双端口（${OLD_SSH_PORTS_SAVED} + ${new_port}），暂未禁用旧端口与密码登录。"
+        _log_info "测通新端口后，随时运行：${VH_SHORTCUT_NAME} disable-22  （或在主菜单选 [6] → [3]）即可禁用 22 端口！"
+        _report_record "6. 高位 SSH 端口与禁密码" "端口 ${OLD_SSH_PORTS_SAVED}" "Phase A：${OLD_SSH_PORTS_SAVED},${new_port}（待禁用旧端口）" "待执行 ${VH_SHORTCUT_NAME} disable-22"
     fi
 }
 
@@ -2095,7 +2097,7 @@ _step6_ssh_harden_phase_b() {
     local old_csv="${OLD_SSH_PORTS_SAVED:-22}"
     [ -z "$new_port" ] && _abort_with_rollback "缺少目标新 SSH 端口记录"
 
-    _log_section "6B. 收口 SSH：仅保留新端口 ${new_port} 并禁用密码登录"
+    _log_section "6B. 禁用旧 SSH 端口（${old_csv}），仅保留 ${new_port} 并关闭密码登录"
     if [ "$SSH_SOCKET_ENABLED" -eq 1 ] || [ "$SSH_SOCKET_ACTIVE" -eq 1 ]; then
         _write_ssh_socket_override "$new_port"
     fi
@@ -2111,19 +2113,153 @@ _step6_ssh_harden_phase_b() {
         [ "$op" = "$new_port" ] && continue
         if _port_in_use "$op" tcp; then
             still_open="${still_open:+$still_open,}$op"
-            _log_warn "旧端口 ${op} 仍有进程监听，暂不移除对应防火墙规则。"
+            _log_warn "旧端口 ${op} 仍有进程监听，暂不移除对应防火墙规则（占用详情如下）："
+            command -v ss >/dev/null 2>&1 && ss -lntp 2>/dev/null | grep -E "(:|\])${op}[[:space:]]" | sed 's/^/  /' || true
         else
             _fw_close_port "$op" tcp
-            _log_ok "已确认旧端口 ${op} 不再监听并清理防火墙放行。"
+            _log_ok "已禁用旧端口 ${op} 并清理对应防火墙放行规则。"
         fi
     done
 
     SSH_PHASE="b"
     CURRENT_SSH_PORTS="$new_port"
     _write_state
-    local verify_txt="新端口监听正常；旧端口已关闭"
+    local verify_txt="新端口 ${new_port} 监听正常；旧端口已禁用"
     [ -n "$still_open" ] && verify_txt="新端口正常；注意旧端口仍监听: ${still_open}"
     _report_record "6. 高位 SSH 端口与禁密码" "端口 ${old_csv} / 允许密码" "仅端口 ${new_port} / 禁密码 / MaxAuthTries 3" "$verify_txt"
+}
+
+_disable_22_and_finalize_ssh() {
+    # 兼容两种情况：
+    # 1) SSH_PHASE == "a"（脚本开启双端口过渡态）→ 直接用已记录状态收口禁用旧端口；
+    # 2) 非 "a" 状态但当前同时监听 22 与高位端口（手工改端口/状态丢失）→ 校验公钥与新端口监听后直接禁用 22。
+    _detect_ssh_env
+    local rec_phase="" rec_bk="" rec_old="" rec_new="" rec_user=""
+    if [ -f "$VH_STATE_FILE" ]; then
+        rec_phase=$(awk -F= '$1=="SSH_PHASE"{v=$2; gsub(/^'\''|'\''$/,"",v); print v; exit}' "$VH_STATE_FILE" 2>/dev/null || true)
+        rec_bk=$(awk -F= '$1=="SSH_BACKUP_DIR"{v=$2; gsub(/^'\''|'\''$/,"",v); print v; exit}' "$VH_STATE_FILE" 2>/dev/null || true)
+        rec_old=$(awk -F= '$1=="OLD_SSH_PORTS_SAVED"{v=$2; gsub(/^'\''|'\''$/,"",v); print v; exit}' "$VH_STATE_FILE" 2>/dev/null || true)
+        rec_new=$(awk -F= '$1=="ACTIVE_NEW_SSH_PORT"{v=$2; gsub(/^'\''|'\''$/,"",v); print v; exit}' "$VH_STATE_FILE" 2>/dev/null || true)
+        rec_user=$(awk -F= '$1=="TARGET_SSH_USER"{v=$2; gsub(/^'\''|'\''$/,"",v); print v; exit}' "$VH_STATE_FILE" 2>/dev/null || true)
+    fi
+
+    if [ "$rec_phase" = "a" ] && [ -n "$rec_new" ]; then
+        OLD_SSH_PORTS_SAVED="$rec_old"
+        ACTIVE_NEW_SSH_PORT="$rec_new"
+        [ -n "$rec_user" ] && TARGET_SSH_USER="$rec_user"
+        SSH_PHASE="$rec_phase"
+        SSH_BACKUP_DIR="$rec_bk"
+        if [ "$DRY_RUN" -eq 1 ]; then
+            _log_info "[模拟] 检测到 Phase A 状态，将禁用旧端口 [${OLD_SSH_PORTS_SAVED}]，仅保留 ${ACTIVE_NEW_SSH_PORT} 并关闭密码登录"
+            return 0
+        fi
+        # 二次确认有效公钥仍在，防止 Phase A 后误删公钥直接禁密码锁死
+        local s1_home s1_ak s1_cnt=0
+        s1_home=$(_get_user_home "$TARGET_SSH_USER")
+        s1_ak="${s1_home}/.ssh/authorized_keys"
+        [ -f "$s1_ak" ] && s1_cnt=$(awk '/^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[[:space:]]+/{c++} END{print c+0}' "$s1_ak" 2>/dev/null)
+        if [ "${s1_cnt:-0}" -le 0 ]; then
+            _log_err "安全拦截：用户 ${TARGET_SSH_USER} 的 ${s1_ak} 中已无有效公钥，拒绝禁用旧端口与密码登录！"
+            return 1
+        fi
+        if [ -z "$SSH_BACKUP_DIR" ] || [ ! -d "$SSH_BACKUP_DIR" ]; then
+            _init_backup
+            _backup_file /etc/ssh/sshd_config
+            _backup_dir /etc/ssh/sshd_config.d
+            _backup_dir "/etc/systemd/system/${SSH_SOCKET_UNIT}.d"
+            _snapshot_firewall
+            SSH_BACKUP_DIR="$VH_BACKUP_DIR"
+            _write_state
+        else
+            VH_BACKUP_DIR="$SSH_BACKUP_DIR"
+            VH_CREATED_LIST="${VH_BACKUP_DIR}/created_files.list"
+            VH_BACKED_LIST="${VH_BACKUP_DIR}/backed_files.list"
+            touch "$VH_CREATED_LIST" "$VH_BACKED_LIST" 2>/dev/null || true
+            chmod 600 "$VH_CREATED_LIST" "$VH_BACKED_LIST" 2>/dev/null || true
+        fi
+        _step6_ssh_harden_phase_b
+        _update_fail2ban_sshd_port "$ACTIVE_NEW_SSH_PORT"
+        return 0
+    fi
+
+    # 场景 2：未经过脚本 Phase A，检查是否同时监听了高位 SSH 端口与 22
+    local high_ports=() p
+    for p in $(printf '%s' "$CURRENT_SSH_PORTS" | tr ',' ' '); do
+        _is_valid_port "$p" && [ "$p" != "22" ] && high_ports+=("$p")
+    done
+    if [ "${#high_ports[@]}" -eq 0 ]; then
+        _log_warn "当前只检测到 SSH 22 端口在监听，未检测到已启用的高位 SSH 端口！"
+        _log_info "安全拦截：禁止在没有高位端口时直接禁用 22。请先执行菜单 [6] → [2] 开启高位端口并实测免密通过后再禁用 22。"
+        return 1
+    fi
+
+    local keep_port="${REQUESTED_SSH_PORT:-${high_ports[0]}}"
+    if [ "$NON_INTERACTIVE" -eq 0 ] && [ "${#high_ports[@]}" -gt 1 ]; then
+        keep_port=$(_prompt_line "检测到多个非 22 SSH 端口 (${high_ports[*]})，请输入要保留的新端口" "$keep_port")
+    elif [ "$NON_INTERACTIVE" -eq 1 ] && [ -z "$REQUESTED_SSH_PORT" ] && [ "${#high_ports[@]}" -gt 1 ]; then
+        _log_err "非交互模式下检测到多个非 22 端口 (${high_ports[*]})，请用 --ssh-port 指定要保留的端口。"
+        return 1
+    fi
+    if ! _is_valid_port "$keep_port" || [ "$keep_port" = "22" ]; then
+        _log_err "无效的保留端口: ${keep_port}"
+        return 1
+    fi
+    local in_ssh=0 hp
+    for hp in "${high_ports[@]}"; do [ "$hp" = "$keep_port" ] && in_ssh=1; done
+    if [ "$in_ssh" -ne 1 ]; then
+        _log_err "安全拦截：目标保留端口 ${keep_port} 不在当前 SSH 配置监听端口 (${high_ports[*]}) 内，禁止禁用 22！"
+        return 1
+    fi
+    if ! _port_in_use "$keep_port" tcp; then
+        _log_err "安全拦截：目标保留端口 ${keep_port}/tcp 当前未处于 LISTEN 状态，禁止禁用 22！"
+        return 1
+    fi
+
+    # 确认至少有 1 条有效公钥再禁用密码登录与 22
+    local home ak key_cnt=0
+    home=$(_get_user_home "$TARGET_SSH_USER")
+    ak="${home}/.ssh/authorized_keys"
+    [ -f "$ak" ] && key_cnt=$(awk '/^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[[:space:]]+/{c++} END{print c+0}' "$ak" 2>/dev/null)
+    if [ "${key_cnt:-0}" -le 0 ]; then
+        _log_err "安全拦截：用户 ${TARGET_SSH_USER} 的 ${ak} 中没有有效公钥，禁止禁用 22 与密码登录！"
+        return 1
+    fi
+
+    echo "即将执行：【禁用 22 端口 + 关闭密码登录】，仅保留 SSH 端口 ${keep_port}！"
+    echo "请确认你已在另一终端实测免密登录成功："
+    echo "  ssh -o PasswordAuthentication=no -o BatchMode=yes -p ${keep_port} ${TARGET_SSH_USER}@<你的VPS_IP> 'echo OK'"
+    if [ "$NON_INTERACTIVE" -eq 1 ]; then
+        if [ "$PUBKEY_VERIFIED" -ne 1 ]; then
+            _log_err "非交互模式执行 disable-22 须显式传入 --pubkey-verified。"
+            return 1
+        fi
+    elif [ "$DRY_RUN" -eq 0 ] && ! _prompt_yn "确认立即禁用 22 端口并关闭密码登录（仅保留 ${keep_port}）吗？" "n"; then
+        _log_info "已取消，未做修改。"
+        return 0
+    fi
+
+    if [ "$DRY_RUN" -eq 1 ]; then
+        _log_info "[模拟] 备份 SSH 与防火墙后，收口至仅保留 ${keep_port} 并禁用 22 与密码登录"
+        return 0
+    fi
+
+    _init_backup
+    _backup_file /etc/ssh/sshd_config
+    _backup_dir /etc/ssh/sshd_config.d
+    _backup_dir "/etc/systemd/system/${SSH_SOCKET_UNIT}.d"
+    _snapshot_firewall
+    OLD_SSH_PORTS_SAVED="$CURRENT_SSH_PORTS"
+    ACTIVE_NEW_SSH_PORT="$keep_port"
+    SSH_BACKUP_DIR="$VH_BACKUP_DIR"
+    SSH_PHASE="a"
+    _write_state
+    _selinux_allow_ssh_port "$keep_port" || _abort_with_rollback "SELinux 放行 ${keep_port}/tcp 失败"
+    if [ "$FW_TYPE" != "none" ]; then
+        _fw_open_port "$keep_port" tcp || _abort_with_rollback "防火墙放行 ${keep_port}/tcp 失败"
+        _fw_reload_active || _abort_with_rollback "防火墙重载失败"
+    fi
+    _step6_ssh_harden_phase_b
+    _update_fail2ban_sshd_port "$ACTIVE_NEW_SSH_PORT"
 }
 
 # ==============================================================================
@@ -3635,6 +3771,7 @@ _menu_ports() {
         echo "  [4] 查看当前防火墙规则与公网监听端口对比"
         echo "  [5] 按向导初始化/重配防火墙（第 7 项）"
         echo "  [0] 返回主菜单"
+        echo "  提示：如需禁用 SSH 22 端口，请回主菜单选 [6] → [3]（联动关闭监听 + 移除防火墙 + 更新 Fail2ban）"
         local c
         c=$(_prompt_line "请选择操作编号 [0-5]" "1")
         case "$c" in
@@ -3666,8 +3803,8 @@ _menu_ssh() {
         printf '%bSSH 安全加固子菜单%b  (当前端口: %s | socket=%s | 阶段: %s)\n' "$BOLD" "$NC" "$CURRENT_SSH_PORTS" "$SSH_SOCKET_ACTIVE" "${ph:-无}"
         printf '%b----------------------------------------------------------------%b\n' "$CYAN" "$NC"
         echo "  [1] 检查/粘贴本地公钥并加固 ~/.ssh 权限（700/600）"
-        echo "  [2] 切换高位 SSH 端口 + 禁密码（两阶段防锁死 Phase A）"
-        echo "  [3] 确认新端口免密登录后收口（关闭旧端口与密码登录）"
+        echo "  [2] 启用高位 SSH 端口（两阶段过渡，实测后紧接着提示禁用 22）"
+        echo "  [3] 禁用 22 端口 + 关闭密码登录（收口至高位端口）"
         echo "  [4] 打印本机 ~/.ssh/config 快捷连接片段"
         echo "  [0] 返回主菜单"
         local c
@@ -3678,22 +3815,7 @@ _menu_ssh() {
                 [ "$DRY_RUN" -eq 0 ] && _init_backup
                 _step4_ssh_pubkey; _step5_verify_key_gate; _step6_ssh_harden_phase_a
                 _menu_pause ;;
-            3)
-                _load_kv_whitelist "$VH_STATE_FILE" "OLD_SSH_PORTS_SAVED ACTIVE_NEW_SSH_PORT TARGET_SSH_USER SSH_PHASE SSH_BACKUP_DIR" || { _log_warn "未找到待收口的 Phase A 状态。"; _menu_pause; continue; }
-                if [ "$SSH_PHASE" != "a" ]; then
-                    _log_warn "当前阶段为 ${SSH_PHASE}（非待收口状态 a）。"
-                else
-                    VH_BACKUP_DIR="${SSH_BACKUP_DIR:-}"
-                    if [ -z "$VH_BACKUP_DIR" ] || [ ! -d "$VH_BACKUP_DIR" ]; then _init_backup
-                    else
-                        VH_CREATED_LIST="${VH_BACKUP_DIR}/created_files.list"
-                        VH_BACKED_LIST="${VH_BACKUP_DIR}/backed_files.list"
-                        touch "$VH_CREATED_LIST" "$VH_BACKED_LIST" 2>/dev/null || true
-                    fi
-                    _step6_ssh_harden_phase_b
-                    _update_fail2ban_sshd_port "$ACTIVE_NEW_SSH_PORT"
-                fi
-                _menu_pause ;;
+            3) _disable_22_and_finalize_ssh; _menu_pause ;;
             4) _print_ssh_config_snippet "<你的VPS_IP>" "${ACTIVE_NEW_SSH_PORT:-${CURRENT_SSH_PORTS%%,*}}" "$TARGET_SSH_USER" "myvps"; _menu_pause ;;
             0|q|Q) return 0 ;;
             *) _log_warn "无效选项: ${c}" ;;
@@ -3774,6 +3896,11 @@ _main_menu() {
         printf '  硬件/磁盘 : %s核 / 内存 %sMB / Swap %sMB / 余盘 %sMB\n' "$CPU_CORES" "$MEM_TOTAL_MB" "$SWAP_TOTAL_MB" "$DISK_AVAIL_MB"
         printf '  SSH/防火墙: 端口 %s (socket=%s) | 防火墙=%s\n' "$CURRENT_SSH_PORTS" "$SSH_SOCKET_ACTIVE" "$FW_TYPE"
         printf '  拥塞/防爆 : BBR=%s | Fail2ban=%s | 快捷呼出=%s\n' "${cur_cc:-?}" "$f2b_st" "$sc_st"
+        local menu_ph=""
+        [ -f "$VH_STATE_FILE" ] && menu_ph=$(awk -F= '$1=="SSH_PHASE"{v=$2; gsub(/^'\''|'\''$/,"",v); print v; exit}' "$VH_STATE_FILE" 2>/dev/null || true)
+        if [ "$menu_ph" = "a" ] || { printf ',%s,' "$CURRENT_SSH_PORTS" | grep -q ',22,' && printf '%s' "$CURRENT_SSH_PORTS" | grep -q ','; }; then
+            printf '  %b[待处理] 检测到 22 端口仍开启！实测高位端口登录后选 [6] → [3]（或运行 %s disable-22）禁用 22%b\n' "$YELLOW" "$VH_SHORTCUT_NAME" "$NC"
+        fi
         printf '%b----------------------------------------------------------------%b\n' "$CYAN" "$NC"
         echo "  【向导与端口】"
         echo "   [1] 一键全流程加固向导（0→14 逐项询问）"
@@ -3782,7 +3909,7 @@ _main_menu() {
         echo "  【基础与安全】"
         echo "   [4] 系统更新与基础工具安装"
         echo "   [5] 时区与 NTP 时钟同步"
-        echo "   [6] SSH 安全加固（公钥 / 改高位端口 / 收口禁密码）"
+        echo "   [6] SSH 安全加固（公钥 / 改高位端口 / 禁用 22 端口与禁密码）"
         echo "   [7] Fail2ban 防爆破管理（安装 / 状态 / 解封）"
         echo "  【性能与维护】"
         echo "   [8] 内存保底优化（ZRAM / Swap 自适应）"
@@ -3849,7 +3976,8 @@ _usage() {
   ports            进入一键放行 / 管理防火墙端口子菜单
   allow <列表>     命令行一键放行端口/端口段（如 80/tcp,443/both,20000-50000/udp）
   allow-listening  命令行一键自动放行当前公网监听与 NAT/nft 跳跃端口段
-  confirm-ssh      本地独立实测「新端口+私钥」成功后，收口 SSH 并禁密码
+  confirm-ssh      本地实测「新端口+私钥」成功后，禁用旧端口（22）并禁密码
+  disable-22       同 confirm-ssh：禁用 22 端口并收口至高位端口（支持手工双端口场景）
   local-client     在本机电脑检查/生成 Ed25519、仅上传公钥、免密实测与配置片段
   rollback [目录|--list] 查看历史或按编号/目录完整回滚
   report           输出最近一次验收对比表
@@ -3901,7 +4029,7 @@ _parse_args() {
                 ;;
         esac
         case "$1" in
-            menu|apply|audit|ports|allow-listening|confirm-ssh|local-client|rollback|report|install|uninstall|update)
+            menu|apply|audit|ports|allow-listening|local-client|rollback|report|install|uninstall|update)
                 MODE="$1"; saw_mode=1; shift ;;
             allow)
                 MODE="allow"; saw_mode=1; shift
@@ -3910,7 +4038,8 @@ _parse_args() {
             --menu) MODE="menu"; saw_mode=1; shift ;;
             --audit|--detect) MODE="audit"; saw_mode=1; shift ;;
             --apply) MODE="apply"; saw_mode=1; shift ;;
-            --confirm-ssh) MODE="confirm-ssh"; saw_mode=1; shift ;;
+            confirm-ssh|disable-22) MODE="confirm-ssh"; saw_mode=1; shift ;;
+            --confirm-ssh|--disable-22) MODE="confirm-ssh"; saw_mode=1; shift ;;
             --local-client|--client) MODE="local-client"; saw_mode=1; shift ;;
             --rollback)
                 MODE="rollback"; saw_mode=1; shift
@@ -4006,26 +4135,9 @@ main() {
     fi
 
     if [ "$MODE" = "confirm-ssh" ]; then
-        # 仅读取受控 SSH 状态字段，绝不覆盖实时探测的 SSH_SOCKET_* 与 FW_TYPE
-        _load_kv_whitelist "$VH_STATE_FILE" "OLD_SSH_PORTS_SAVED ACTIVE_NEW_SSH_PORT TARGET_SSH_USER SSH_PHASE SSH_BACKUP_DIR" \
-            || { _log_err "未找到 Phase A 状态记录 (${VH_STATE_FILE})，请先执行 apply。"; exit 1; }
-        if [ "$SSH_PHASE" != "a" ]; then
-            _log_err "当前 SSH_PHASE=${SSH_PHASE}（非待收口状态 'a'），拒绝重复收口。"
-            exit 1
-        fi
-        VH_BACKUP_DIR="${SSH_BACKUP_DIR:-}"
-        if [ -z "$VH_BACKUP_DIR" ] || [ ! -d "$VH_BACKUP_DIR" ]; then
-            _init_backup
-        else
-            VH_CREATED_LIST="${VH_BACKUP_DIR}/created_files.list"
-            VH_BACKED_LIST="${VH_BACKUP_DIR}/backed_files.list"
-            touch "$VH_CREATED_LIST" "$VH_BACKED_LIST" 2>/dev/null || true
-            chmod 600 "$VH_CREATED_LIST" "$VH_BACKED_LIST" 2>/dev/null || true
-        fi
-        _step6_ssh_harden_phase_b
-        _update_fail2ban_sshd_port "$ACTIVE_NEW_SSH_PORT"
+        _disable_22_and_finalize_ssh || exit 1
         _print_report
-        _print_ssh_config_snippet "<你的VPS_IP>" "$ACTIVE_NEW_SSH_PORT" "$TARGET_SSH_USER" "myvps"
+        _print_ssh_config_snippet "<你的VPS_IP>" "${ACTIVE_NEW_SSH_PORT:-${CURRENT_SSH_PORTS%%,*}}" "$TARGET_SSH_USER" "myvps"
         exit 0
     fi
 
