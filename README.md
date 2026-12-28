@@ -6,7 +6,7 @@
 - `advanced_relay.sh`：进阶中转与端口转发子脚本
 - `xray_manager.sh`：`Xray-core` 节点管理子脚本
 - `parser.sh`：第三方节点分享链接解析器
-- `vps_harden.sh`：全 Linux 新购 VPS 初始化安全加固与网络/系统优化面板（`v1.3.1`，快捷命令 **`vpsh`**，支持一键安装呼出、纯交互菜单、一键放行八合一端口与 NAT 跳跃段、`vpsh disable-22` 禁用 22 端口、交互式安全自更新及多版本回滚）
+- `vps_harden.sh`：全 Linux 新购 VPS 初始化安全加固与网络/系统优化面板（`v1.3.2`，快捷命令 **`vpsh`**，支持一键安装呼出、纯交互菜单、一键放行八合一端口与 NAT 跳跃段、可选**带密码/仅密钥**高位端口与禁用 22、交互式安全自更新及多版本回滚）
 
 ---
 
@@ -62,7 +62,9 @@ vpsh allow-listening         # 一键自动放行全部公网监听 + NAT/nft �
 vpsh allow 80/tcp,443/both,20000-50000/udp   # 命令行一键放行指定端口或端口段
 vpsh apply                   # 执行 0→14 全流程加固（默认逐项询问）
 vpsh --dry-run               # 模拟预览全部步骤与动态计算参数（零修改）
-vpsh disable-22              # 测通高位端口后禁用 22 端口并关闭密码登录（等同 confirm-ssh，兼容手工双端口）
+vpsh --keep-password -y      # 保留密码登录，仅更换高位 SSH 端口（停驻 Phase A，测通后 disable-22）
+vpsh disable-22 --keep-password  # 禁用 22 端口但保留密码登录（配合 Fail2ban + 强密码）
+vpsh disable-22              # 测通高位端口后禁用 22 端口（自动延续 Phase A 所选认证方式）
 vpsh confirm-ssh             # 同 disable-22：收口 SSH 至高位端口并更新 Fail2ban
 vpsh report                  # 查看最近一次验收对比表
 vpsh rollback --list         # 查看历史备份列表
@@ -85,6 +87,8 @@ vpsh install / uninstall     # 安装或卸载 /usr/local/bin/vpsh
 | `--ssh-user <user>` | 指定目标 SSH 登录用户（默认 `SUDO_USER` 或 `root`） |
 | `--ssh-port <port>` | 指定高位 SSH 端口（默认在 `20000–60000` 内随机挑选空闲端口） |
 | `--pubkey-verified` | 声明已在本地完成免密实测（用于非交互模式下解锁第 6 项 Phase A） |
+| `--keep-password` | 换高位端口及禁用 22 时保留密码登录（无需强制公钥，建议配合 Fail2ban + 强密码） |
+| `--disable-password` | 换高位端口及禁用 22 时显式关闭密码登录（默认，需先验证公钥） |
 | `--disable-ssh-socket` | Ubuntu 22.04+/24.04 下切换回 `ssh.service`，而非 override `ssh.socket` |
 | `--allow-ports <list>` | 除 SSH 外额外放行的业务端口（例：`80/tcp,443/tcp,443/udp`） |
 | `--timezone <tz>` | 指定时区（默认 `Asia/Shanghai`） |

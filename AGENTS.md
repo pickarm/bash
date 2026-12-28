@@ -5,7 +5,7 @@
 - [advanced_relay.sh](file:///c:/Users/冰淇淋/Documents/AI/bash/advanced_relay.sh)：进阶中转与端口转发子脚本
 - [xray_manager.sh](file:///c:/Users/冰淇淋/Documents/AI/bash/xray_manager.sh)：`Xray-core` 节点管理子脚本
 - [parser.sh](file:///c:/Users/冰淇淋/Documents/AI/bash/parser.sh)：第三方节点分享链接解析器
-- [vps_harden.sh](file:///c:/Users/冰淇淋/Documents/AI/bash/vps_harden.sh)：全 Linux 新购 VPS 初始化安全加固与网络/系统优化面板（`v1.3.1`，快捷命令 `vpsh`，支持纯交互主菜单、一键放行八合一/NAT 端口、`disable-22` 禁用 22 端口、交互式安全自更新及多版本回滚）
+- [vps_harden.sh](file:///c:/Users/冰淇淋/Documents/AI/bash/vps_harden.sh)：全 Linux 新购 VPS 初始化安全加固与网络/系统优化面板（`v1.3.2`，快捷命令 `vpsh`，支持纯交互主菜单、一键放行八合一/NAT 端口、带密码或仅密钥切换高位端口与 `disable-22`、交互式安全自更新及多版本回滚）
 
 ## 全局硬约束
 - **换行符铁律**：全部 `.sh` 文件必须保持纯 LF（`CRLF=0`）。

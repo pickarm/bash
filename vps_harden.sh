@@ -59,7 +59,7 @@ fi
 set -o pipefail
 
 # ==============================================================================
-# vps_harden.sh — 全 Linux VPS 初始化安全加固与网络/系统优化脚本（v1.3.1）
+# vps_harden.sh — 全 Linux VPS 初始化安全加固与网络/系统优化脚本（v1.3.2）
 # 模式:
 #   menu             （终端无参数默认）纯交互式编号主菜单面板（快捷命令: vpsh）
 #   apply            按 0→14 安全顺序执行完整加固（可逐项询问）
@@ -75,7 +75,7 @@ set -o pipefail
 #   update           交互式检查并安全更新脚本（校验哈希/语法/备份旧版）
 # ==============================================================================
 
-VH_VERSION="1.3.1"
+VH_VERSION="1.3.2"
 VH_SHORTCUT_NAME="vpsh"
 VH_SHORTCUT_PATH="/usr/local/bin/vpsh"
 VH_UPDATE_URL="${VH_UPDATE_URL:-https://raw.githubusercontent.com/pickarm/bash/main/vps_harden.sh}"
@@ -105,6 +105,8 @@ SKIP_UPDATE=0
 SKIP_CHECK=0
 SKIP_SSH_HARDEN=0
 PUBKEY_VERIFIED=0
+KEEP_PASSWORD_AUTH=0
+KEEP_PASSWORD_EXPLICIT=0
 DISABLE_SSH_SOCKET=0
 ALLOW_ALPINE_AUTO_UPGRADE=0
 ONLY_STEPS=""
@@ -500,6 +502,7 @@ OLD_SSH_PORTS_SAVED='${OLD_SSH_PORTS_SAVED}'
 ACTIVE_NEW_SSH_PORT='${ACTIVE_NEW_SSH_PORT}'
 TARGET_SSH_USER='${TARGET_SSH_USER}'
 SSH_PHASE='${SSH_PHASE:-none}'
+KEEP_PASSWORD_AUTH='${KEEP_PASSWORD_AUTH:-0}'
 SSH_BACKUP_DIR='${SSH_BACKUP_DIR}'
 LAST_BACKUP_DIR='${VH_BACKUP_DIR}'
 EOF
@@ -1799,11 +1802,30 @@ _step4_ssh_pubkey() {
 # ==============================================================================
 
 _step5_verify_key_gate() {
-    _log_section "5. 私钥免密实测（防锁死硬闸门）"
+    _log_section "5. SSH 登录方式确认与防锁死硬闸门"
+    if [ "$KEEP_PASSWORD_AUTH" -eq 1 ]; then
+        _log_warn "已选择【保留密码登录】：仅更换高位端口并禁用 22，无需强制公钥。请务必使用强密码并配合 Fail2ban 防爆破！"
+        SSH_GATE_PASSED=1
+        _report_record "5. SSH 认证确认" "允许密码登录" "保留密码（仅换高位端口+禁 22）" "待新端口实测密码登录"
+        return 0
+    fi
     if [ "$SSH_HAS_VALID_KEY" -ne 1 ]; then
-        _log_warn "无有效 authorized_keys 公钥，防锁死硬闸门生效：跳过第 6 项。"
+        if [ "$NON_INTERACTIVE" -eq 0 ] && [ "$DRY_RUN" -eq 0 ] && [ -r /dev/tty ]; then
+            _log_warn "当前尚未检测到可用 SSH 公钥。"
+            local mode_ans
+            mode_ans=$(_prompt_line "请选择：1=保留密码登录，仅换高位端口并禁用 22；2=跳过第 6 项（先去配公钥）" "1")
+            if [ "$mode_ans" = "1" ] || [ "${mode_ans,,}" = "p" ]; then
+                KEEP_PASSWORD_AUTH=1
+                KEEP_PASSWORD_EXPLICIT=1
+                SSH_GATE_PASSED=1
+                _log_warn "已切换为【保留密码登录 + 高位端口 + 禁用 22】模式（建议同时启用第 8 项 Fail2ban）。"
+                _report_record "5. SSH 认证确认" "无公钥" "保留密码（仅换高位端口+禁 22）" "用户选择保留密码"
+                return 0
+            fi
+        fi
+        _log_warn "无有效 authorized_keys 公钥且未指定 --keep-password，防锁死硬闸门生效：跳过第 6 项。"
         SSH_GATE_PASSED=0
-        _report_record "5. 私钥免密硬闸门" "无公钥" "拦截禁密码与关旧端口" "已触发防锁死保护"
+        _report_record "5. SSH 认证确认" "无公钥" "拦截禁密码与关旧端口" "可加 --keep-password 保留密码换端口"
         return 0
     fi
     local test_port
@@ -1817,7 +1839,7 @@ _step5_verify_key_gate() {
         return 0
     fi
 
-    echo "请在【你的本地电脑】新开终端实测（保持当前连接不要关）："
+    echo "请在【你的本地电脑】新开终端实测免密登录（保持当前连接不要关）："
     echo "  ssh -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o BatchMode=yes -p ${test_port} ${TARGET_SSH_USER}@<你的VPS_IP> 'echo OK'"
     echo ""
 
@@ -1832,13 +1854,23 @@ _step5_verify_key_gate() {
         _report_record "5. 私钥免密硬闸门" "待验证" "未传确认标记" "拦截（防锁死）"
         return 0
     fi
-    if _prompt_yn "你已在本地电脑实测看到 OK 了吗？" "n"; then
-        SSH_GATE_PASSED=1
-        _report_record "5. 私钥免密硬闸门" "待验证" "本地实测免密成功" "已通过"
-    else
-        SSH_GATE_PASSED=0
-        _report_record "5. 私钥免密硬闸门" "待验证" "未确认免密" "拦截（防锁死）"
-    fi
+    local ans
+    ans=$(_prompt_line "已在另一终端看到 OK 请输入 y；若要【保留密码登录仅换高位端口】请输入 p；其他键跳过第 6 项" "n")
+    case "$ans" in
+        y|Y|yes|YES|Yes)
+            KEEP_PASSWORD_AUTH=0
+            SSH_GATE_PASSED=1
+            _report_record "5. 私钥免密硬闸门" "待验证" "本地实测免密成功（将禁密码）" "已通过" ;;
+        p|P)
+            KEEP_PASSWORD_AUTH=1
+            KEEP_PASSWORD_EXPLICIT=1
+            SSH_GATE_PASSED=1
+            _log_warn "已切换为【保留密码登录 + 高位端口 + 禁用 22】模式（建议启用 Fail2ban）。"
+            _report_record "5. SSH 认证确认" "有公钥" "保留密码（仅换高位端口+禁 22）" "用户选择保留密码" ;;
+        *)
+            SSH_GATE_PASSED=0
+            _report_record "5. 私钥免密硬闸门" "待验证" "未确认免密" "拦截（防锁死）" ;;
+    esac
 }
 
 # ==============================================================================
@@ -1893,12 +1925,17 @@ _comment_ssh_conflicts_global_only() {
     # 仅注释全局段（遇到 Match 块立即停止注释），绝不误伤 Match 条件规则
     local cfg="$1" skip_block="$2"
     local tmp="${cfg}.vh.$$"
-    awk -v sb="$skip_block" -v f="$cfg" '
+    awk -v sb="$skip_block" -v f="$cfg" -v keep_pw="$KEEP_PASSWORD_AUTH" '
         sb==1 && /^# BEGIN VPS_HARDEN$/ {inb=1; print; next}
         sb==1 && /^# END VPS_HARDEN$/ {inb=0; print; next}
         /^[[:space:]]*Match[[:space:]]+/ {inm=1}
-        !inb && !inm && /^[[:space:]]*(Port|PasswordAuthentication|KbdInteractiveAuthentication|ChallengeResponseAuthentication|PermitEmptyPasswords|MaxAuthTries)[[:space:]]+/ {
-            print "# [vps_harden] " $0; next
+        !inb && !inm {
+            if (keep_pw == 1 && /^[[:space:]]*(Port|PasswordAuthentication|PermitEmptyPasswords|MaxAuthTries)[[:space:]]+/) {
+                print "# [vps_harden] " $0; next
+            }
+            if (keep_pw != 1 && /^[[:space:]]*(Port|PasswordAuthentication|KbdInteractiveAuthentication|ChallengeResponseAuthentication|PermitEmptyPasswords|MaxAuthTries)[[:space:]]+/) {
+                print "# [vps_harden] " $0; next
+            }
         }
         {print}
         END { if (inm) printf "[注意] %s 含 Match 条件块，已保留未动，请确认其中未覆盖认证或端口。\n", f > "/dev/stderr" }
@@ -1922,16 +1959,20 @@ _write_sshd_hardening() {
     done
     content+="PubkeyAuthentication yes\n"
     if [ "$phase" = "b" ]; then
-        content+="PasswordAuthentication no\n"
-        content+="KbdInteractiveAuthentication no\n"
-        if [ "$OPENSSH_VER" != "0.0" ] && ! _version_ge "$OPENSSH_VER" "8.7"; then
-            content+="ChallengeResponseAuthentication no\n"
+        if [ "$KEEP_PASSWORD_AUTH" -eq 1 ]; then
+            content+="PasswordAuthentication yes\n"
+        else
+            content+="PasswordAuthentication no\n"
+            content+="KbdInteractiveAuthentication no\n"
+            if [ "$OPENSSH_VER" != "0.0" ] && ! _version_ge "$OPENSSH_VER" "8.7"; then
+                content+="ChallengeResponseAuthentication no\n"
+            fi
         fi
         content+="PermitEmptyPasswords no\n"
         content+="MaxAuthTries 3\n"
     fi
 
-    [ "$DRY_RUN" -eq 1 ] && { _log_info "[模拟] 写入 SSH 加固配置 (phase=${phase}, 端口: ${ports[*]})"; return 0; }
+    [ "$DRY_RUN" -eq 1 ] && { _log_info "[模拟] 写入 SSH 配置 (phase=${phase}, 端口: ${ports[*]}, 保留密码=${KEEP_PASSWORD_AUTH})"; return 0; }
 
     if _sshd_has_dropin_include; then
         mkdir -p "$drop_dir"
@@ -1969,13 +2010,15 @@ _write_sshd_hardening() {
         eff_empty=$(printf '%s\n' "$eff" | awk '$1=="permitemptypasswords"{print $2; exit}')
         eff_tries=$(printf '%s\n' "$eff" | awk '$1=="maxauthtries"{print $2; exit}')
 
-        # 兼容极老 OpenSSH 无 kbdinteractiveauthentication 键的情况
-        if [ -n "$eff_kbd" ] && [ "$eff_kbd" != "no" ]; then
+        local expect_pw="no"
+        [ "$KEEP_PASSWORD_AUTH" -eq 1 ] && expect_pw="yes"
+        # 兼容极老 OpenSSH 无 kbdinteractiveauthentication 键的情况（仅禁密码模式下强制检查）
+        if [ "$KEEP_PASSWORD_AUTH" -ne 1 ] && [ -n "$eff_kbd" ] && [ "$eff_kbd" != "no" ]; then
             _log_err "sshd -T 显示 KbdInteractiveAuthentication=${eff_kbd}（未关闭）！"
             return 1
         fi
-        if [ "$eff_pw" != "no" ] || [ "$eff_empty" != "no" ] || [ "$eff_pub" != "yes" ] || [ "$eff_tries" != "3" ]; then
-            _log_err "sshd -T 生效值未达预期：pw=${eff_pw} kbd=${eff_kbd:-?} pub=${eff_pub} empty=${eff_empty} tries=${eff_tries}"
+        if [ "$eff_pw" != "$expect_pw" ] || [ "$eff_empty" != "no" ] || [ "$eff_pub" != "yes" ] || [ "$eff_tries" != "3" ]; then
+            _log_err "sshd -T 生效值未达预期：pw=${eff_pw}(期望 ${expect_pw}) kbd=${eff_kbd:-?} pub=${eff_pub} empty=${eff_empty} tries=${eff_tries}"
             return 1
         fi
         if [ "$SSH_SOCKET_ACTIVE" -eq 0 ] && [ "$eff_ports" != "$target_port" ]; then
@@ -1987,9 +2030,11 @@ _write_sshd_hardening() {
 }
 
 _step6_ssh_harden_phase_a() {
-    _log_section "6. 修改高位 SSH 端口 + 禁用密码登录（两阶段防锁死）"
-    [ "$SKIP_SSH_HARDEN" -eq 1 ] && { _report_record "6. 高位 SSH 端口与禁密码" "端口 ${CURRENT_SSH_PORTS}" "已跳过" "用户指定跳过"; return 0; }
-    [ "$SSH_GATE_PASSED" -ne 1 ] && { _report_record "6. 高位 SSH 端口与禁密码" "端口 ${CURRENT_SSH_PORTS}" "未修改（防锁死）" "等待本地免密实测"; return 0; }
+    local pw_label="禁用密码（仅密钥）"
+    [ "$KEEP_PASSWORD_AUTH" -eq 1 ] && pw_label="保留密码登录"
+    _log_section "6. 修改高位 SSH 端口（${pw_label}，两阶段防锁死）"
+    [ "$SKIP_SSH_HARDEN" -eq 1 ] && { _report_record "6. 高位 SSH 端口" "端口 ${CURRENT_SSH_PORTS}" "已跳过" "用户指定跳过"; return 0; }
+    [ "$SSH_GATE_PASSED" -ne 1 ] && { _report_record "6. 高位 SSH 端口" "端口 ${CURRENT_SSH_PORTS}" "未修改（防锁死）" "等待确认登录方式"; return 0; }
 
     # 收集并保留原有全部监听端口 + 当前会话端口
     local old_ports=() p sess_port
@@ -2028,10 +2073,10 @@ _step6_ssh_harden_phase_a() {
     local phase_a_ports=("${old_ports[@]}")
     [ "$already_ssh" -eq 0 ] && phase_a_ports+=("$new_port")
 
-    _log_info "规划：原端口 [${OLD_SSH_PORTS_SAVED}] → 新端口 ${new_port}（Phase A 保留原端口过渡，实测通过后再收口禁密码）"
+    _log_info "规划：原端口 [${OLD_SSH_PORTS_SAVED}] → 新端口 ${new_port}（认证模式: ${pw_label}；Phase A 保留原端口过渡，实测通过后再禁用旧端口）"
     if [ "$DRY_RUN" -eq 1 ]; then
-        _log_info "[模拟] Phase A 监听: ${phase_a_ports[*]}；Phase B 收口为 ${new_port} + 禁密码"
-        _report_record "6. 高位 SSH 端口与禁密码" "端口 ${OLD_SSH_PORTS_SAVED}" "模拟目标 ${new_port} + 禁密码" "模拟模式"
+        _log_info "[模拟] Phase A 监听: ${phase_a_ports[*]}；Phase B 收口为仅 ${new_port}（${pw_label}）"
+        _report_record "6. 高位 SSH 端口" "端口 ${OLD_SSH_PORTS_SAVED}" "模拟目标 ${new_port}（${pw_label}）" "模拟模式"
         return 0
     fi
 
@@ -2069,26 +2114,32 @@ _step6_ssh_harden_phase_a() {
     sleep 1
     _port_in_use "$new_port" tcp || _abort_with_rollback "重载后未检测到新端口 ${new_port} 处于 LISTEN 状态"
 
-    _log_ok "高位新端口 ${new_port} 已监听！当前为双端口过渡（${OLD_SSH_PORTS_SAVED} + ${new_port}），旧端口（含 22）与密码登录暂未禁用。"
+    _log_ok "高位新端口 ${new_port} 已监听！当前为双端口过渡（${OLD_SSH_PORTS_SAVED} + ${new_port}），旧端口（含 22）暂未禁用。"
     echo ""
     echo "================================================================"
     echo "【防锁死关键一步】保持当前 SSH 窗口不要关！另开本地终端实测："
-    echo "  ssh -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o BatchMode=yes -p ${new_port} ${TARGET_SSH_USER}@<你的VPS_IP> 'echo NEW_PORT_OK'"
+    if [ "$KEEP_PASSWORD_AUTH" -eq 1 ]; then
+        echo "  ssh -p ${new_port} ${TARGET_SSH_USER}@<你的VPS_IP>   （输入密码实测登录成功）"
+    else
+        echo "  ssh -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o BatchMode=yes -p ${new_port} ${TARGET_SSH_USER}@<你的VPS_IP> 'echo NEW_PORT_OK'"
+    fi
     echo "================================================================"
     echo ""
 
     if [ "$NON_INTERACTIVE" -eq 1 ]; then
-        _log_warn "非交互模式已安全停驻 Phase A（暂未禁用 ${OLD_SSH_PORTS_SAVED}）；本地验证新端口成功后运行：${VH_SHORTCUT_NAME} disable-22"
-        _report_record "6. 高位 SSH 端口与禁密码" "端口 ${OLD_SSH_PORTS_SAVED}" "Phase A：${OLD_SSH_PORTS_SAVED},${new_port}（暂留旧端口）" "验证后运行 ${VH_SHORTCUT_NAME} disable-22"
+        _log_warn "非交互模式已安全停驻 Phase A（暂未禁用 ${OLD_SSH_PORTS_SAVED}）；实测新端口成功后运行：${VH_SHORTCUT_NAME} disable-22$( [ "$KEEP_PASSWORD_AUTH" -eq 1 ] && echo ' --keep-password' )"
+        _report_record "6. 高位 SSH 端口" "端口 ${OLD_SSH_PORTS_SAVED}" "Phase A：${OLD_SSH_PORTS_SAVED},${new_port}（${pw_label}）" "验证后运行 ${VH_SHORTCUT_NAME} disable-22"
         return 0
     fi
-    if _prompt_yn "新端口 ${new_port} 已在另一终端免密登录成功了吗？输入 y 立即【禁用旧端口 ${OLD_SSH_PORTS_SAVED} + 关闭密码登录】（回车暂缓）" "n"; then
+    local q_action="【禁用旧端口 ${OLD_SSH_PORTS_SAVED} + 关闭密码登录】"
+    [ "$KEEP_PASSWORD_AUTH" -eq 1 ] && q_action="【禁用旧端口 ${OLD_SSH_PORTS_SAVED}（保留密码登录）】"
+    if _prompt_yn "新端口 ${new_port} 已在另一终端登录成功了吗？输入 y 立即${q_action}（回车暂缓）" "n"; then
         _step6_ssh_harden_phase_b
         _update_fail2ban_sshd_port "$ACTIVE_NEW_SSH_PORT"
     else
-        _log_warn "已暂留双端口（${OLD_SSH_PORTS_SAVED} + ${new_port}），暂未禁用旧端口与密码登录。"
-        _log_info "测通新端口后，随时运行：${VH_SHORTCUT_NAME} disable-22  （或在主菜单选 [6] → [3]）即可禁用 22 端口！"
-        _report_record "6. 高位 SSH 端口与禁密码" "端口 ${OLD_SSH_PORTS_SAVED}" "Phase A：${OLD_SSH_PORTS_SAVED},${new_port}（待禁用旧端口）" "待执行 ${VH_SHORTCUT_NAME} disable-22"
+        _log_warn "已暂留双端口（${OLD_SSH_PORTS_SAVED} + ${new_port}），暂未禁用旧端口。"
+        _log_info "测通新端口后，随时运行：${VH_SHORTCUT_NAME} disable-22$( [ "$KEEP_PASSWORD_AUTH" -eq 1 ] && echo ' --keep-password' )  （或在主菜单选 [6] → [3]）即可禁用 22 端口！"
+        _report_record "6. 高位 SSH 端口" "端口 ${OLD_SSH_PORTS_SAVED}" "Phase A：${OLD_SSH_PORTS_SAVED},${new_port}（待禁用旧端口）" "待执行 ${VH_SHORTCUT_NAME} disable-22"
     fi
 }
 
@@ -2097,7 +2148,9 @@ _step6_ssh_harden_phase_b() {
     local old_csv="${OLD_SSH_PORTS_SAVED:-22}"
     [ -z "$new_port" ] && _abort_with_rollback "缺少目标新 SSH 端口记录"
 
-    _log_section "6B. 禁用旧 SSH 端口（${old_csv}），仅保留 ${new_port} 并关闭密码登录"
+    local pw_label="禁密码"
+    [ "$KEEP_PASSWORD_AUTH" -eq 1 ] && pw_label="保留密码登录"
+    _log_section "6B. 禁用旧 SSH 端口（${old_csv}），仅保留 ${new_port}（${pw_label}）"
     if [ "$SSH_SOCKET_ENABLED" -eq 1 ] || [ "$SSH_SOCKET_ACTIVE" -eq 1 ]; then
         _write_ssh_socket_override "$new_port"
     fi
@@ -2126,7 +2179,8 @@ _step6_ssh_harden_phase_b() {
     _write_state
     local verify_txt="新端口 ${new_port} 监听正常；旧端口已禁用"
     [ -n "$still_open" ] && verify_txt="新端口正常；注意旧端口仍监听: ${still_open}"
-    _report_record "6. 高位 SSH 端口与禁密码" "端口 ${old_csv} / 允许密码" "仅端口 ${new_port} / 禁密码 / MaxAuthTries 3" "$verify_txt"
+    [ "$KEEP_PASSWORD_AUTH" -eq 1 ] && _log_warn "提示：已保留密码登录，请确保使用强密码并启用 Fail2ban（菜单 [7]）防爆破！"
+    _report_record "6. 高位 SSH 端口" "端口 ${old_csv}" "仅端口 ${new_port} / ${pw_label} / MaxAuthTries 3" "$verify_txt"
 }
 
 _disable_22_and_finalize_ssh() {
@@ -2134,13 +2188,17 @@ _disable_22_and_finalize_ssh() {
     # 1) SSH_PHASE == "a"（脚本开启双端口过渡态）→ 直接用已记录状态收口禁用旧端口；
     # 2) 非 "a" 状态但当前同时监听 22 与高位端口（手工改端口/状态丢失）→ 校验公钥与新端口监听后直接禁用 22。
     _detect_ssh_env
-    local rec_phase="" rec_bk="" rec_old="" rec_new="" rec_user=""
+    local rec_phase="" rec_bk="" rec_old="" rec_new="" rec_user="" rec_keep_pw=""
     if [ -f "$VH_STATE_FILE" ]; then
         rec_phase=$(awk -F= '$1=="SSH_PHASE"{v=$2; gsub(/^'\''|'\''$/,"",v); print v; exit}' "$VH_STATE_FILE" 2>/dev/null || true)
         rec_bk=$(awk -F= '$1=="SSH_BACKUP_DIR"{v=$2; gsub(/^'\''|'\''$/,"",v); print v; exit}' "$VH_STATE_FILE" 2>/dev/null || true)
         rec_old=$(awk -F= '$1=="OLD_SSH_PORTS_SAVED"{v=$2; gsub(/^'\''|'\''$/,"",v); print v; exit}' "$VH_STATE_FILE" 2>/dev/null || true)
         rec_new=$(awk -F= '$1=="ACTIVE_NEW_SSH_PORT"{v=$2; gsub(/^'\''|'\''$/,"",v); print v; exit}' "$VH_STATE_FILE" 2>/dev/null || true)
         rec_user=$(awk -F= '$1=="TARGET_SSH_USER"{v=$2; gsub(/^'\''|'\''$/,"",v); print v; exit}' "$VH_STATE_FILE" 2>/dev/null || true)
+        rec_keep_pw=$(awk -F= '$1=="KEEP_PASSWORD_AUTH"{v=$2; gsub(/^'\''|'\''$/,"",v); print v; exit}' "$VH_STATE_FILE" 2>/dev/null || true)
+    fi
+    if [ "$KEEP_PASSWORD_EXPLICIT" -eq 0 ] && [ "$rec_keep_pw" = "1" ]; then
+        KEEP_PASSWORD_AUTH=1
     fi
 
     if [ "$rec_phase" = "a" ] && [ -n "$rec_new" ]; then
@@ -2150,17 +2208,18 @@ _disable_22_and_finalize_ssh() {
         SSH_PHASE="$rec_phase"
         SSH_BACKUP_DIR="$rec_bk"
         if [ "$DRY_RUN" -eq 1 ]; then
-            _log_info "[模拟] 检测到 Phase A 状态，将禁用旧端口 [${OLD_SSH_PORTS_SAVED}]，仅保留 ${ACTIVE_NEW_SSH_PORT} 并关闭密码登录"
+            _log_info "[模拟] 检测到 Phase A 状态，将禁用旧端口 [${OLD_SSH_PORTS_SAVED}]，仅保留 ${ACTIVE_NEW_SSH_PORT}（KEEP_PASSWORD_AUTH=${KEEP_PASSWORD_AUTH}）"
             return 0
         fi
-        # 二次确认有效公钥仍在，防止 Phase A 后误删公钥直接禁密码锁死
-        local s1_home s1_ak s1_cnt=0
-        s1_home=$(_get_user_home "$TARGET_SSH_USER")
-        s1_ak="${s1_home}/.ssh/authorized_keys"
-        [ -f "$s1_ak" ] && s1_cnt=$(awk '/^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[[:space:]]+/{c++} END{print c+0}' "$s1_ak" 2>/dev/null)
-        if [ "${s1_cnt:-0}" -le 0 ]; then
-            _log_err "安全拦截：用户 ${TARGET_SSH_USER} 的 ${s1_ak} 中已无有效公钥，拒绝禁用旧端口与密码登录！"
-            return 1
+        if [ "$KEEP_PASSWORD_AUTH" -ne 1 ]; then
+            local s1_home s1_ak s1_cnt=0
+            s1_home=$(_get_user_home "$TARGET_SSH_USER")
+            s1_ak="${s1_home}/.ssh/authorized_keys"
+            [ -f "$s1_ak" ] && s1_cnt=$(awk '/^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[[:space:]]+/{c++} END{print c+0}' "$s1_ak" 2>/dev/null)
+            if [ "${s1_cnt:-0}" -le 0 ]; then
+                _log_err "安全拦截：用户 ${TARGET_SSH_USER} 的 ${s1_ak} 中已无有效公钥，拒绝禁密码！若需保留密码仅禁用 22，请加 --keep-password。"
+                return 1
+            fi
         fi
         if [ -z "$SSH_BACKUP_DIR" ] || [ ! -d "$SSH_BACKUP_DIR" ]; then
             _init_backup
@@ -2215,31 +2274,46 @@ _disable_22_and_finalize_ssh() {
         return 1
     fi
 
-    # 确认至少有 1 条有效公钥再禁用密码登录与 22
-    local home ak key_cnt=0
-    home=$(_get_user_home "$TARGET_SSH_USER")
-    ak="${home}/.ssh/authorized_keys"
-    [ -f "$ak" ] && key_cnt=$(awk '/^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[[:space:]]+/{c++} END{print c+0}' "$ak" 2>/dev/null)
-    if [ "${key_cnt:-0}" -le 0 ]; then
-        _log_err "安全拦截：用户 ${TARGET_SSH_USER} 的 ${ak} 中没有有效公钥，禁止禁用 22 与密码登录！"
-        return 1
+    # 交互模式下如未显式指定，让用户选是否保留密码登录
+    if [ "$KEEP_PASSWORD_EXPLICIT" -eq 0 ] && [ "$NON_INTERACTIVE" -eq 0 ] && [ "$DRY_RUN" -eq 0 ]; then
+        local pw_pick
+        pw_pick=$(_prompt_line "禁用 22 时请选择认证方式：1=保留密码登录（无需公钥），2=禁用密码登录（仅密钥）" "1")
+        [ "$pw_pick" = "1" ] && KEEP_PASSWORD_AUTH=1 || KEEP_PASSWORD_AUTH=0
     fi
 
-    echo "即将执行：【禁用 22 端口 + 关闭密码登录】，仅保留 SSH 端口 ${keep_port}！"
-    echo "请确认你已在另一终端实测免密登录成功："
-    echo "  ssh -o PasswordAuthentication=no -o BatchMode=yes -p ${keep_port} ${TARGET_SSH_USER}@<你的VPS_IP> 'echo OK'"
-    if [ "$NON_INTERACTIVE" -eq 1 ]; then
-        if [ "$PUBKEY_VERIFIED" -ne 1 ]; then
-            _log_err "非交互模式执行 disable-22 须显式传入 --pubkey-verified。"
+    # 仅禁密码模式强制要求至少 1 条合法公钥
+    if [ "$KEEP_PASSWORD_AUTH" -ne 1 ]; then
+        local home ak key_cnt=0
+        home=$(_get_user_home "$TARGET_SSH_USER")
+        ak="${home}/.ssh/authorized_keys"
+        [ -f "$ak" ] && key_cnt=$(awk '/^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[[:space:]]+/{c++} END{print c+0}' "$ak" 2>/dev/null)
+        if [ "${key_cnt:-0}" -le 0 ]; then
+            _log_err "安全拦截：用户 ${TARGET_SSH_USER} 的 ${ak} 中没有有效公钥，禁止禁密码！如需保留密码仅禁用 22，请加 --keep-password。"
             return 1
         fi
-    elif [ "$DRY_RUN" -eq 0 ] && ! _prompt_yn "确认立即禁用 22 端口并关闭密码登录（仅保留 ${keep_port}）吗？" "n"; then
+    fi
+
+    local desc="禁用 22 端口 + 关闭密码登录"
+    [ "$KEEP_PASSWORD_AUTH" -eq 1 ] && desc="禁用 22 端口（保留密码登录）"
+    echo "即将执行：【${desc}】，仅保留 SSH 端口 ${keep_port}！"
+    echo "请确认你已在另一终端实测登录成功："
+    if [ "$KEEP_PASSWORD_AUTH" -eq 1 ]; then
+        echo "  ssh -p ${keep_port} ${TARGET_SSH_USER}@<你的VPS_IP>"
+    else
+        echo "  ssh -o PasswordAuthentication=no -o BatchMode=yes -p ${keep_port} ${TARGET_SSH_USER}@<你的VPS_IP> 'echo OK'"
+    fi
+    if [ "$NON_INTERACTIVE" -eq 1 ]; then
+        if [ "$KEEP_PASSWORD_AUTH" -ne 1 ] && [ "$PUBKEY_VERIFIED" -ne 1 ]; then
+            _log_err "非交互模式禁密码执行 disable-22 须显式传入 --pubkey-verified。"
+            return 1
+        fi
+    elif [ "$DRY_RUN" -eq 0 ] && ! _prompt_yn "确认立即执行【${desc}】（仅保留 ${keep_port}）吗？" "n"; then
         _log_info "已取消，未做修改。"
         return 0
     fi
 
     if [ "$DRY_RUN" -eq 1 ]; then
-        _log_info "[模拟] 备份 SSH 与防火墙后，收口至仅保留 ${keep_port} 并禁用 22 与密码登录"
+        _log_info "[模拟] 备份 SSH 与防火墙后，收口至仅保留 ${keep_port}（${desc}）"
         return 0
     fi
 
@@ -2260,6 +2334,168 @@ _disable_22_and_finalize_ssh() {
     fi
     _step6_ssh_harden_phase_b
     _update_fail2ban_sshd_port "$ACTIVE_NEW_SSH_PORT"
+}
+
+_menu_toggle_ssh_password() {
+    local cur_pw="未知"
+    command -v sshd >/dev/null 2>&1 && cur_pw=$(sshd -T 2>/dev/null | awk '$1=="passwordauthentication"{print $2; exit}')
+    echo "当前 SSH PasswordAuthentication = ${cur_pw:-未知}"
+    local act
+    act=$(_prompt_line "请选择：1=开启密码登录，2=关闭密码登录（仅密钥），0=取消" "0")
+    case "$act" in
+        1)
+            if [ "$DRY_RUN" -eq 0 ] && ! _prompt_yn "确认开启 SSH 密码登录？（建议配合高位端口 + Fail2ban + 强密码）" "y"; then
+                _log_info "已取消。"; return 0
+            fi
+            KEEP_PASSWORD_AUTH=1
+            KEEP_PASSWORD_EXPLICIT=1
+            [ "$DRY_RUN" -eq 0 ] && _init_backup
+            _write_sshd_password_only "yes"
+            ;;
+        2)
+            local home ak key_cnt=0
+            home=$(_get_user_home "$TARGET_SSH_USER")
+            ak="${home}/.ssh/authorized_keys"
+            [ -f "$ak" ] && key_cnt=$(awk '/^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[[:space:]]+/{c++} END{print c+0}' "$ak" 2>/dev/null)
+            if [ "${key_cnt:-0}" -le 0 ]; then
+                _log_err "安全拦截：用户 ${TARGET_SSH_USER} 的 ${ak} 中没有有效公钥，禁止关闭密码登录！"
+                return 1
+            fi
+            echo "关闭密码前请确认本地已实测免密登录成功："
+            echo "  ssh -o PasswordAuthentication=no -o BatchMode=yes -p ${CURRENT_SSH_PORTS%%,*} ${TARGET_SSH_USER}@<你的VPS_IP> 'echo OK'"
+            if [ "$DRY_RUN" -eq 0 ] && ! _prompt_yn "确认立即关闭 SSH 密码登录（仅允许密钥）吗？" "n"; then
+                _log_info "已取消。"; return 0
+            fi
+            KEEP_PASSWORD_AUTH=0
+            KEEP_PASSWORD_EXPLICIT=1
+            [ "$DRY_RUN" -eq 0 ] && _init_backup
+            _write_sshd_password_only "no"
+            ;;
+        *) _log_info "已取消。"; return 0 ;;
+    esac
+}
+
+_state_update_keep_password() {
+    local val="$1"
+    [ "$DRY_RUN" -eq 1 ] && return 0
+    if [ ! -f "$VH_STATE_FILE" ]; then
+        _write_state
+        return 0
+    fi
+    local tmp="${VH_STATE_FILE}.kp.$$"
+    awk -v v="$val" '
+        /^KEEP_PASSWORD_AUTH=/ { print "KEEP_PASSWORD_AUTH='\''" v "'\''"; d=1; next }
+        { print }
+        END { if (!d) print "KEEP_PASSWORD_AUTH='\''" v "'\''" }
+    ' "$VH_STATE_FILE" > "$tmp" && chmod 600 "$tmp" 2>/dev/null && mv -f "$tmp" "$VH_STATE_FILE" || rm -f "$tmp"
+}
+
+_write_sshd_password_only() {
+    local val="$1"
+    [ "$DRY_RUN" -eq 1 ] && { _log_info "[模拟] 将 SSH PasswordAuthentication 设为 ${val}"; return 0; }
+    local need_chal=0
+    [ "$val" = "no" ] && [ "$OPENSSH_VER" != "0.0" ] && ! _version_ge "$OPENSSH_VER" "8.7" && need_chal=1
+    local drop_dir="/etc/ssh/sshd_config.d" drop_file="${drop_dir}/00-vps-harden.conf"
+    if _sshd_has_dropin_include; then
+        mkdir -p "$drop_dir"
+        _backup_file "$drop_file"
+        if [ -f "$drop_file" ]; then
+            local t="${drop_file}.vh.$$"
+            awk -v v="$val" -v ch="$need_chal" '
+                /^[[:space:]]*PasswordAuthentication[[:space:]]+/ { next }
+                /^[[:space:]]*(KbdInteractiveAuthentication|ChallengeResponseAuthentication)[[:space:]]+/ { next }
+                { print }
+                END {
+                    print "PasswordAuthentication " v
+                    if (v == "no") {
+                        print "KbdInteractiveAuthentication no"
+                        if (ch == 1) print "ChallengeResponseAuthentication no"
+                    }
+                }
+            ' "$drop_file" > "$t" || { rm -f "$t"; _abort_with_rollback "更新 ${drop_file} 失败"; }
+            cat "$t" > "$drop_file" && rm -f "$t"
+        else
+            {
+                echo "# Managed by vps_harden.sh"
+                echo "PubkeyAuthentication yes"
+                echo "PasswordAuthentication ${val}"
+                if [ "$val" = "no" ]; then
+                    echo "KbdInteractiveAuthentication no"
+                    [ "$need_chal" -eq 1 ] && echo "ChallengeResponseAuthentication no"
+                fi
+                echo "PermitEmptyPasswords no"
+            } > "$drop_file"
+        fi
+        chmod 644 "$drop_file"
+        local cfg
+        for cfg in /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf; do
+            [ -f "$cfg" ] && [ "$cfg" != "$drop_file" ] || continue
+            _comment_ssh_conflicts_pw_only "$cfg" "$val" || _abort_with_rollback "清理 ${cfg} 冲突项失败"
+        done
+    else
+        local main_cfg="/etc/ssh/sshd_config"
+        _backup_file "$main_cfg"
+        local t="${main_cfg}.vh.$$"
+        if grep -q '^# BEGIN VPS_HARDEN$' "$main_cfg" 2>/dev/null; then
+            # 块内原地更新，不破坏 # BEGIN VPS_HARDEN 管理块且避免重复堆积注释行
+            awk -v v="$val" -v ch="$need_chal" '
+                /^# BEGIN VPS_HARDEN$/ { inb=1; print; next }
+                /^# END VPS_HARDEN$/ {
+                    print "PasswordAuthentication " v
+                    if (v == "no") {
+                        print "KbdInteractiveAuthentication no"
+                        if (ch == 1) print "ChallengeResponseAuthentication no"
+                    }
+                    inb=0; print; next
+                }
+                inb && /^[[:space:]]*(PasswordAuthentication|KbdInteractiveAuthentication|ChallengeResponseAuthentication)[[:space:]]+/ { next }
+                { print }
+            ' "$main_cfg" > "$t" || { rm -f "$t"; _abort_with_rollback "更新 ${main_cfg} 受控块失败"; }
+            cat "$t" > "$main_cfg" && rm -f "$t"
+            _comment_ssh_conflicts_pw_only "$main_cfg" "$val" 1 || _abort_with_rollback "清理 ${main_cfg} 冲突项失败"
+        else
+            _comment_ssh_conflicts_pw_only "$main_cfg" "$val" 0 || _abort_with_rollback "清理 ${main_cfg} 冲突项失败"
+            {
+                echo "# BEGIN VPS_HARDEN"
+                echo "PasswordAuthentication ${val}"
+                if [ "$val" = "no" ]; then
+                    echo "KbdInteractiveAuthentication no"
+                    [ "$need_chal" -eq 1 ] && echo "ChallengeResponseAuthentication no"
+                fi
+                echo "# END VPS_HARDEN"
+                cat "$main_cfg"
+            } > "$t" && chmod 600 "$t" 2>/dev/null && mv -f "$t" "$main_cfg" || { rm -f "$t"; _abort_with_rollback "写入 ${main_cfg} 受控块失败"; }
+        fi
+    fi
+    local test_out eff eff_pw eff_kbd
+    test_out=$(_sshd_test) || { _log_err "sshd -t 失败：${test_out}"; _abort_with_rollback "修改密码认证语法校验失败"; }
+    eff=$(sshd -T 2>/dev/null) || _abort_with_rollback "sshd -T 校验失败"
+    eff_pw=$(printf '%s\n' "$eff" | awk '$1=="passwordauthentication"{print $2; exit}')
+    eff_kbd=$(printf '%s\n' "$eff" | awk '$1=="kbdinteractiveauthentication"{print $2; exit}')
+    [ "$eff_pw" = "$val" ] || _abort_with_rollback "sshd -T 实际 PasswordAuthentication=${eff_pw}，期望 ${val}"
+    if [ "$val" = "no" ] && [ -n "$eff_kbd" ] && [ "$eff_kbd" != "no" ]; then
+        _abort_with_rollback "sshd -T 实际 KbdInteractiveAuthentication=${eff_kbd}（未关闭）"
+    fi
+    _ssh_reload_or_restart reload || _abort_with_rollback "SSH 重载失败"
+    # 仅局部更新 state.env 中的 KEEP_PASSWORD_AUTH，避免覆盖清空 Phase A/B 状态
+    _state_update_keep_password "$KEEP_PASSWORD_AUTH"
+    _log_ok "已将 SSH PasswordAuthentication 更新为 ${val} 并生效！"
+}
+
+_comment_ssh_conflicts_pw_only() {
+    local cfg="$1" val="$2" skip_block="${3:-0}" tmp="${cfg}.pw.$$"
+    awk -v v="$val" -v sb="$skip_block" '
+        sb==1 && /^# BEGIN VPS_HARDEN$/ {inb=1; print; next}
+        sb==1 && /^# END VPS_HARDEN$/ {inb=0; print; next}
+        /^[[:space:]]*Match[[:space:]]+/ {inm=1}
+        !inb && !inm && /^[[:space:]]*PasswordAuthentication[[:space:]]+/ { print "# [vps_harden] " $0; next }
+        !inb && !inm && /^[[:space:]]*(KbdInteractiveAuthentication|ChallengeResponseAuthentication)[[:space:]]+/ {
+            if (v=="no" || $2=="no") { print "# [vps_harden] " $0; next }
+        }
+        { print }
+    ' "$cfg" > "$tmp" || { rm -f "$tmp"; return 1; }
+    if ! cmp -s "$cfg" "$tmp"; then _backup_file "$cfg" && cat "$tmp" > "$cfg" || { rm -f "$tmp"; return 1; }; fi
+    rm -f "$tmp"
 }
 
 # ==============================================================================
@@ -3803,20 +4039,30 @@ _menu_ssh() {
         printf '%bSSH 安全加固子菜单%b  (当前端口: %s | socket=%s | 阶段: %s)\n' "$BOLD" "$NC" "$CURRENT_SSH_PORTS" "$SSH_SOCKET_ACTIVE" "${ph:-无}"
         printf '%b----------------------------------------------------------------%b\n' "$CYAN" "$NC"
         echo "  [1] 检查/粘贴本地公钥并加固 ~/.ssh 权限（700/600）"
-        echo "  [2] 启用高位 SSH 端口（两阶段过渡，实测后紧接着提示禁用 22）"
-        echo "  [3] 禁用 22 端口 + 关闭密码登录（收口至高位端口）"
-        echo "  [4] 打印本机 ~/.ssh/config 快捷连接片段"
+        echo "  [2] 启用高位 SSH 端口（两阶段过渡，可选【保留密码】或【仅密钥】）"
+        echo "  [3] 禁用 22 端口（按所选方式收口：保留密码 或 关闭密码）"
+        echo "  [4] 单独开启 / 关闭 SSH 密码登录（关闭前强制校验有效公钥）"
+        echo "  [5] 打印本机 ~/.ssh/config 快捷连接片段"
         echo "  [0] 返回主菜单"
         local c
-        c=$(_prompt_line "请选择操作编号 [0-4]" "0")
+        c=$(_prompt_line "请选择操作编号 [0-5]" "0")
         case "$c" in
             1) [ "$DRY_RUN" -eq 0 ] && _init_backup; _step4_ssh_pubkey; _step5_verify_key_gate; _menu_pause ;;
             2)
                 [ "$DRY_RUN" -eq 0 ] && _init_backup
-                _step4_ssh_pubkey; _step5_verify_key_gate; _step6_ssh_harden_phase_a
+                local amode
+                amode=$(_prompt_line "请选择新端口认证方式：1=保留密码登录（无需公钥），2=禁用密码登录（仅密钥免密）" "1")
+                if [ "$amode" = "1" ]; then
+                    KEEP_PASSWORD_AUTH=1; KEEP_PASSWORD_EXPLICIT=1; SSH_GATE_PASSED=1
+                else
+                    KEEP_PASSWORD_AUTH=0; KEEP_PASSWORD_EXPLICIT=1
+                    _step4_ssh_pubkey; _step5_verify_key_gate
+                fi
+                _step6_ssh_harden_phase_a
                 _menu_pause ;;
             3) _disable_22_and_finalize_ssh; _menu_pause ;;
-            4) _print_ssh_config_snippet "<你的VPS_IP>" "${ACTIVE_NEW_SSH_PORT:-${CURRENT_SSH_PORTS%%,*}}" "$TARGET_SSH_USER" "myvps"; _menu_pause ;;
+            4) _menu_toggle_ssh_password; _menu_pause ;;
+            5) _print_ssh_config_snippet "<你的VPS_IP>" "${ACTIVE_NEW_SSH_PORT:-${CURRENT_SSH_PORTS%%,*}}" "$TARGET_SSH_USER" "myvps"; _menu_pause ;;
             0|q|Q) return 0 ;;
             *) _log_warn "无效选项: ${c}" ;;
         esac
@@ -3994,6 +4240,8 @@ _usage() {
   --ssh-user <user>            目标 SSH 登录用户（默认 SUDO_USER 或 root）
   --ssh-port <port>            指定高位 SSH 端口（默认随机 20000-60000 空闲端口）
   --pubkey-verified            声明已在本地实测免密登录成功
+  --keep-password              换高位端口及禁用 22 时保留密码登录（无需强制公钥，建议配合 Fail2ban）
+  --disable-password           换高位端口及禁用 22 时显式关闭密码登录（默认，需先验证公钥）
   --disable-ssh-socket         Ubuntu 22.04+/24.04 下切换至 ssh.service
   --allow-ports <list>         额外放行端口，如 80/tcp,443/tcp,443/udp
   --timezone <tz>              指定时区（默认 Asia/Shanghai）
@@ -4053,6 +4301,8 @@ _parse_args() {
             --ssh-user) _require_opt_val "$1" "${2:-}"; TARGET_SSH_USER="$2"; shift 2 ;;
             --ssh-port) _require_opt_val "$1" "${2:-}"; REQUESTED_SSH_PORT="$2"; saw_batch_opt=1; shift 2 ;;
             --pubkey-verified) PUBKEY_VERIFIED=1; saw_batch_opt=1; shift ;;
+            --keep-password) KEEP_PASSWORD_AUTH=1; KEEP_PASSWORD_EXPLICIT=1; saw_batch_opt=1; shift ;;
+            --disable-password) KEEP_PASSWORD_AUTH=0; KEEP_PASSWORD_EXPLICIT=1; saw_batch_opt=1; shift ;;
             --disable-ssh-socket) DISABLE_SSH_SOCKET=1; shift ;;
             --allow-ports) _require_opt_val "$1" "${2:-}"; ALLOW_PORTS="$2"; saw_batch_opt=1; shift 2 ;;
             --timezone) _require_opt_val "$1" "${2:-}"; TARGET_TIMEZONE="$2"; shift 2 ;;

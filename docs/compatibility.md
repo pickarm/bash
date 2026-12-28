@@ -32,7 +32,7 @@
 - `bash xldj.sh help`：查看命令行参数列表。
 
 ## `vps_harden.sh`（独立全 Linux 初始化加固面板，快捷命令 `vpsh`）说明
-按用户专项需求新增的独立运维脚本 `vps_harden.sh`（`v1.3.1`），与代理主脚本解耦，不改变 `xldj.sh` 原有校时与协议策略：
+按用户专项需求新增的独立运维脚本 `vps_harden.sh`（`v1.3.2`），与代理主脚本解耦，不改变 `xldj.sh` 原有校时与协议策略：
 - **交互面板与自更新**：终端无参数运行自动进入纯交互式分组编号主菜单（支持 `/usr/local/bin/vpsh` 一键安装/卸载，兼容 SELinux 上下文）；`update` / `[17]` 仅允许 HTTPS 更新源（自定义非官方域名二次确认），下载至临时文件校验体积、无 CRLF、版本标识与 `bash -n` 后展示版本和 `sha256` 询问确认，独立备份旧版脚本后原子替换本体与 `/usr/local/bin/vpsh` 并支持热重载新版菜单。
 - **覆盖范围**：主流 VPS Linux（Debian/Ubuntu、RHEL/CentOS 7+/Rocky/Alma/Fedora/Oracle/Amazon/openEuler/Anolis、Alpine、Arch、openSUSE）及常见 Linux/无 init 容器，并对 Void（`xbps`）、Gentoo（`emerge`）、Slackware（`slackpkg`）、NixOS（仅审计）提供识别与平滑兜底。
 - **防锁死与可交互可回滚**：本地端 `local-client` 经 `stdin` 管道仅上传 `.pub` 公钥并验证免密；全流程向导在 1→14 每一步执行前说明作用并询问 `y`（执行）/ `n`（跳过）/ `q`（安全中止）；服务端采用两阶段 SSH 切换（Phase A 保留原全部端口及 `$SSH_CONNECTION` 端口 + 新端口过渡，实测通过后经 Phase B / `confirm-ssh` 收口禁密码并仅清理全局段冲突行、保留 `Match` 块）；兼容 Ubuntu 22.04+/24.04 `ssh.socket`/`sshd.socket` 与 SELinux `semanage port`；所有关键变更集中备份至 `/var/backups/vps_harden/<时间戳>/`（同秒自动加序号防撞名），延迟创建备份目录以免无操作污染 `latest_backup`，支持异常自动回滚、`rollback --list` 查看历史及交互按编号回滚文件、防火墙、Swap/ZRAM 与 `ssh.socket`。
