@@ -30,3 +30,9 @@
 - `bash xldj.sh check-os` / `doctor`：查看系统、发行版家族、包管理器、Init 模式、架构、libc、SELinux 及防火墙工具状态。
 - `bash xldj.sh restart-service`：按当前 Init 模式（`systemd` / `openrc` / `direct`）重启 `sing-box`。
 - `bash xldj.sh help`：查看命令行参数列表。
+
+## `vps_harden.sh`（独立全 Linux 初始化加固脚本）说明
+按用户专项需求新增的独立运维脚本 `vps_harden.sh`（`v1.1.0`），与代理主脚本解耦，不改变 `xldj.sh` 原有校时与协议策略：
+- **覆盖范围**：主流 VPS Linux（Debian/Ubuntu、RHEL/CentOS 7+/Rocky/Alma/Fedora/Oracle/Amazon/openEuler/Anolis、Alpine、Arch、openSUSE）及常见 Linux/无 init 容器，并对 Void（`xbps`）、Gentoo（`emerge`）、Slackware（`slackpkg`）、NixOS（仅审计）提供识别与平滑兜底。
+- **防锁死与回滚**：本地端 `local-client` 经 `stdin` 管道仅上传 `.pub` 公钥并验证免密；服务端采用两阶段 SSH 切换（Phase A 保留原全部端口及 `$SSH_CONNECTION` 端口 + 新端口过渡，实测通过后经 Phase B / `confirm-ssh` 收口禁密码并仅清理全局段冲突行、保留 `Match` 块）；兼容 Ubuntu 22.04+/24.04 `ssh.socket`/`sshd.socket` 与 SELinux `semanage port`；所有关键变更集中备份至 `/var/backups/vps_harden/<时间戳>/` 并支持异常自动回滚与 `rollback` 命令恢复文件、防火墙、Swap/ZRAM 与 `ssh.socket`。
+- **防火墙与系统优化**：`firewalld`/`ufw`/`nftables`（独立 `/etc/nftables.d/vps-harden.nft` 幂等删表重建不覆写现有表）/`iptables`+`ip6tables`（标准顺序置顶 `lo`/`ESTABLISHED`/`icmp` 后插 SSH 与业务端口）；容器环境自动跳过系统校时与 Swap/ZRAM 创建；自适应计算 ZRAM/Swap 容量、journald 上限（兼容 CentOS 7 systemd 219）及 TCP 内存分档缓冲；`unattended-upgrades` / `dnf-automatic` / `yum-cron` 均禁自动重启。
