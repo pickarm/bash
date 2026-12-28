@@ -59,17 +59,26 @@ fi
 set -o pipefail
 
 # ==============================================================================
-# vps_harden.sh — 全 Linux VPS 初始化安全加固与网络/系统优化脚本（v1.2.0）
+# vps_harden.sh — 全 Linux VPS 初始化安全加固与网络/系统优化脚本（v1.3.0）
 # 模式:
-#   apply          （默认）按 0→14 安全顺序执行完整加固（两阶段防锁死 SSH）
-#   audit          仅执行 0+1 只读环境侦测与安全基线审计（零修改）
-#   confirm-ssh    本地另起连接实测「新端口+私钥」成功后，收口 SSH 并禁密码
-#   local-client   在本机电脑运行：检查/生成 Ed25519、仅上传公钥、免密实测与配置片段
-#   rollback [目录] 按指定或最近一次备份目录完整回滚
-#   report         输出最近一次验收对比表
+#   menu             （终端无参数默认）纯交互式编号主菜单面板（快捷命令: vpsh）
+#   apply            按 0→14 安全顺序执行完整加固（可逐项询问）
+#   audit            仅执行 0+1 只读环境侦测与安全基线审计（零修改）
+#   ports            进入一键放行 / 管理防火墙端口子菜单
+#   allow <列表>     命令行一键放行端口或端口段（如 80/tcp,443/both,20000-50000/udp）
+#   allow-listening  命令行一键自动放行当前公网监听与 NAT/nft 跳跃端口段
+#   confirm-ssh      本地实测「新端口+私钥」成功后，收口 SSH 并禁密码
+#   local-client     本机电脑检查/生成 Ed25519、仅上传公钥、免密实测与配置片段
+#   rollback [目录|--list] 查看历史或按编号/目录完整回滚
+#   report           输出最近一次验收对比表
+#   install/uninstall 安装或卸载快捷呼出命令 /usr/local/bin/vpsh
+#   update           交互式检查并安全更新脚本（校验哈希/语法/备份旧版）
 # ==============================================================================
 
-VH_VERSION="1.2.0"
+VH_VERSION="1.3.0"
+VH_SHORTCUT_NAME="vpsh"
+VH_SHORTCUT_PATH="/usr/local/bin/vpsh"
+VH_UPDATE_URL="${VH_UPDATE_URL:-https://raw.githubusercontent.com/pickarm/bash/main/vps_harden.sh}"
 VH_BACKUP_ROOT="/var/backups/vps_harden"
 VH_STATE_DIR="/var/lib/vps_harden"
 VH_STATE_FILE="${VH_STATE_DIR}/state.env"
@@ -81,7 +90,8 @@ VH_BACKED_LIST=""
 VH_ROLLING_BACK=0
 
 # 运行参数
-MODE="apply"
+MODE="auto"
+ALLOW_CLI_SPEC=""
 DRY_RUN=0
 NON_INTERACTIVE=0
 TARGET_SSH_USER=""
@@ -344,10 +354,19 @@ _get_current_session_port() {
 
 _init_backup() {
     [ "$DRY_RUN" -eq 1 ] && return 0
-    local ts
+    local ts cand seq=1
     ts=$(date '+%Y%m%d-%H%M%S' 2>/dev/null || date '+%s' 2>/dev/null || echo "0")
-    VH_BACKUP_DIR="${VH_BACKUP_ROOT}/${ts}"
-    mkdir -p "${VH_BACKUP_DIR}/files" "${VH_STATE_DIR}" 2>/dev/null || {
+    mkdir -p "$VH_BACKUP_ROOT" "$VH_STATE_DIR" 2>/dev/null || {
+        _log_err "无法创建备份根目录: ${VH_BACKUP_ROOT}"
+        exit 1
+    }
+    cand="${VH_BACKUP_ROOT}/${ts}"
+    while [ -e "$cand" ]; do
+        seq=$((seq + 1))
+        cand="${VH_BACKUP_ROOT}/${ts}-${seq}"
+    done
+    VH_BACKUP_DIR="$cand"
+    mkdir -p "${VH_BACKUP_DIR}/files" 2>/dev/null || {
         _log_err "无法创建备份目录: ${VH_BACKUP_DIR}"
         exit 1
     }
@@ -1245,38 +1264,97 @@ _fw_open_port() {
 
 _fw_close_port() {
     local port="$1" proto="${2:-tcp}"
+    local dash_port="${port//:/-}" colon_port="${port//-/:}"
     [ "$DRY_RUN" -eq 1 ] && return 0
     case "$FW_TYPE" in
         firewalld)
-            firewall-cmd --permanent --zone="$FW_ZONE" --remove-port="${port}/${proto}" >/dev/null 2>&1 || true
-            [ "$port" = "22" ] && firewall-cmd --permanent --zone="$FW_ZONE" --remove-service=ssh >/dev/null 2>&1 || true
+            firewall-cmd --permanent --zone="$FW_ZONE" --remove-port="${dash_port}/${proto}" >/dev/null 2>&1 || true
+            [ "$dash_port" = "22" ] && firewall-cmd --permanent --zone="$FW_ZONE" --remove-service=ssh >/dev/null 2>&1 || true
             firewall-cmd --reload >/dev/null 2>&1 || true
             ;;
         ufw)
-            ufw --force delete allow "${port}/${proto}" >/dev/null 2>&1 || true
-            if [ "$port" = "22" ]; then
+            ufw --force delete allow "${colon_port}/${proto}" >/dev/null 2>&1 || true
+            if [ "$colon_port" = "22" ]; then
                 ufw --force delete allow ssh >/dev/null 2>&1 || true
                 ufw --force delete allow OpenSSH >/dev/null 2>&1 || true
             fi
             ;;
         nftables)
             if command -v nft >/dev/null 2>&1 && nft list table inet vps_harden >/dev/null 2>&1; then
-                local h
+                local removed=0 h
                 while IFS= read -r h; do
-                    [ -n "$h" ] && nft delete rule inet vps_harden input handle "$h" >/dev/null 2>&1 || true
-                done < <(nft -a list chain inet vps_harden input 2>/dev/null | awk -v p="$port" -v pr="$proto" '$0 ~ pr " dport " p " " && /# handle /{print $NF}')
-                _fw_persist_nft_table
+                    if [ -n "$h" ] && nft delete rule inet vps_harden input handle "$h" >/dev/null 2>&1; then
+                        removed=1
+                    fi
+                done < <(nft -a list chain inet vps_harden input 2>/dev/null | awk -v p="$dash_port" -v pr="$proto" '$0 ~ pr " dport " p " " && /# handle /{print $NF}')
+                # 同步处理集合规则（如 tcp dport { 22, 80, 443 } accept）
+                local cur_tbl tmp_nft
+                cur_tbl=$(nft list table inet vps_harden 2>/dev/null || true)
+                if [ -n "$cur_tbl" ]; then
+                    tmp_nft=$(mktemp /tmp/vpsh_nft.XXXXXX 2>/dev/null) || tmp_nft=""
+                    if [ -n "$tmp_nft" ]; then
+                        local changed_flag
+                        changed_flag=$(mktemp /tmp/vpsh_nft_chg.XXXXXX 2>/dev/null) || changed_flag=""
+                        [ -n "$changed_flag" ] && rm -f "$changed_flag"
+                        {
+                            echo "table inet vps_harden"
+                            echo "delete table inet vps_harden"
+                            printf '%s\n' "$cur_tbl" | awk -v pr="$proto" -v target="$dash_port" -v cf="$changed_flag" '
+                                {
+                                    pat = pr "[[:space:]]+dport[[:space:]]+\\{[^}]+\\}"
+                                    if (match($0, pat)) {
+                                        prefix = substr($0, 1, RSTART-1)
+                                        seg = substr($0, RSTART, RLENGTH)
+                                        suffix = substr($0, RSTART+RLENGTH)
+                                        body = seg; sub(/^.*\{/, "", body); sub(/\}.*$/, "", body)
+                                        n = split(body, arr, ",")
+                                        new_body = ""; hit = 0
+                                        for (i=1; i<=n; i++) {
+                                            item = arr[i]; gsub(/^[[:space:]]+|[[:space:]]+$/, "", item)
+                                            if (item == target) { hit = 1; continue }
+                                            if (item != "") new_body = (new_body == "" ? item : new_body ", " item)
+                                        }
+                                        if (hit) {
+                                            if (cf != "") print "1" > cf
+                                            if (new_body == "") next
+                                            print prefix pr " dport { " new_body " }" suffix
+                                            next
+                                        }
+                                    }
+                                    print
+                                }
+                            '
+                        } > "$tmp_nft"
+                        if [ -n "$changed_flag" ] && [ -f "$changed_flag" ]; then
+                            rm -f "$changed_flag"
+                            if nft -c -f "$tmp_nft" >/dev/null 2>&1 && nft -f "$tmp_nft" >/dev/null 2>&1; then
+                                removed=1
+                            else
+                                rm -f "$tmp_nft"
+                                _log_err "nftables 集合规则重建失败，已保持原规则不变。"
+                                return 1
+                            fi
+                        fi
+                        rm -f "$tmp_nft" "$changed_flag"
+                    fi
+                fi
+                if [ "$removed" -eq 1 ]; then
+                    _fw_persist_nft_table
+                else
+                    _log_warn "nftables 表 inet vps_harden 中未找到精确规则 ${dash_port}/${proto}（若在更大端口段内，请按原段移除）。"
+                    return 1
+                fi
             fi
             ;;
         iptables)
             if command -v iptables >/dev/null 2>&1; then
-                while iptables -C INPUT -p "$proto" --dport "$port" -j ACCEPT >/dev/null 2>&1; do
-                    iptables -D INPUT -p "$proto" --dport "$port" -j ACCEPT >/dev/null 2>&1 || break
+                while iptables -C INPUT -p "$proto" --dport "$colon_port" -j ACCEPT >/dev/null 2>&1; do
+                    iptables -D INPUT -p "$proto" --dport "$colon_port" -j ACCEPT >/dev/null 2>&1 || break
                 done
             fi
             if command -v ip6tables >/dev/null 2>&1; then
-                while ip6tables -C INPUT -p "$proto" --dport "$port" -j ACCEPT >/dev/null 2>&1; do
-                    ip6tables -D INPUT -p "$proto" --dport "$port" -j ACCEPT >/dev/null 2>&1 || break
+                while ip6tables -C INPUT -p "$proto" --dport "$colon_port" -j ACCEPT >/dev/null 2>&1; do
+                    ip6tables -D INPUT -p "$proto" --dport "$colon_port" -j ACCEPT >/dev/null 2>&1 || break
                 done
             fi
             _fw_persist_iptables
@@ -3170,20 +3248,614 @@ _run_local_client() {
 }
 
 # ==============================================================================
+# 快捷呼出命令 (vpsh) 安装/卸载与交互式安全自更新
+# ==============================================================================
+
+_self_script_path() {
+    readlink -f "$0" 2>/dev/null || realpath "$0" 2>/dev/null || printf '%s' "$0"
+}
+
+_fix_bin_selinux() {
+    local target="$1"
+    [ -e "$target" ] && command -v getenforce >/dev/null 2>&1 || return 0
+    local m
+    m=$(getenforce 2>/dev/null || true)
+    case "$m" in
+        Enforcing|Permissive)
+            restorecon -F "$target" >/dev/null 2>&1 || chcon -t bin_t "$target" >/dev/null 2>&1 || true ;;
+    esac
+}
+
+_install_shortcut() {
+    local self_path
+    self_path="$(_self_script_path)"
+    if [ ! -f "$self_path" ]; then
+        _log_err "无法定位当前脚本文件，请先下载保存成文件再运行 install。"
+        return 1
+    fi
+    if [ "$DRY_RUN" -eq 1 ]; then
+        _log_info "[模拟] 安装快捷呼出命令: ${VH_SHORTCUT_PATH} (来源: ${self_path})"
+        return 0
+    fi
+    if [ "$(id -u)" -ne 0 ]; then
+        _log_err "安装 ${VH_SHORTCUT_PATH} 需要 root 权限。"
+        return 1
+    fi
+    mkdir -p "$(dirname "$VH_SHORTCUT_PATH")"
+    if [ "$self_path" = "$VH_SHORTCUT_PATH" ]; then
+        chmod 755 "$VH_SHORTCUT_PATH"
+        _fix_bin_selinux "$VH_SHORTCUT_PATH"
+        _log_ok "快捷命令 ${VH_SHORTCUT_NAME} 已就绪：${VH_SHORTCUT_PATH}"
+        return 0
+    fi
+    local tmp="${VH_SHORTCUT_PATH}.tmp.$$"
+    cp -f "$self_path" "$tmp" && chmod 755 "$tmp" && mv -f "$tmp" "$VH_SHORTCUT_PATH" || { rm -f "$tmp"; _log_err "安装快捷命令失败"; return 1; }
+    _fix_bin_selinux "$VH_SHORTCUT_PATH"
+    _log_ok "快捷命令已安装！以后在任意目录直接输入 ${VH_SHORTCUT_NAME} 即可呼出本面板。"
+}
+
+_uninstall_shortcut() {
+    if [ "$DRY_RUN" -eq 1 ]; then
+        _log_info "[模拟] 移除快捷呼出命令: ${VH_SHORTCUT_PATH}"
+        return 0
+    fi
+    if [ "$(id -u)" -ne 0 ]; then
+        _log_err "卸载 ${VH_SHORTCUT_PATH} 需要 root 权限。"
+        return 1
+    fi
+    if [ ! -e "$VH_SHORTCUT_PATH" ]; then
+        _log_info "当前未安装快捷命令 ${VH_SHORTCUT_PATH}。"
+        return 0
+    fi
+    if [ "$NON_INTERACTIVE" -eq 0 ] && ! _prompt_yn "确认移除快捷呼出命令 ${VH_SHORTCUT_PATH}？（不会删除历史备份记录）" "n"; then
+        _log_info "已取消卸载。"
+        return 0
+    fi
+    rm -f "$VH_SHORTCUT_PATH" && _log_ok "已移除 ${VH_SHORTCUT_PATH}。"
+}
+
+_sha256_short() {
+    local f="$1"
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$f" 2>/dev/null | awk '{print substr($1,1,12)}'
+    elif command -v openssl >/dev/null 2>&1; then
+        openssl dgst -sha256 "$f" 2>/dev/null | awk '{print substr($NF,1,12)}'
+    else
+        echo "未知"
+    fi
+}
+
+_download_to_file() {
+    local url="$1" dst="$2"
+    if command -v curl >/dev/null 2>&1; then
+        _with_timeout 60 curl -fsSL --connect-timeout 10 --max-time 55 -o "$dst" "$url" && [ -s "$dst" ] && return 0
+    fi
+    if command -v wget >/dev/null 2>&1; then
+        (_with_timeout 60 wget -q -T 25 -O "$dst" "$url" || _with_timeout 60 wget -q -O "$dst" "$url") && [ -s "$dst" ] && return 0
+    fi
+    return 1
+}
+
+_update_script() {
+    _log_section "交互式检查并更新脚本 (${VH_SHORTCUT_NAME} / vps_harden.sh)"
+    local self_path
+    self_path="$(_self_script_path)"
+    if [ ! -f "$self_path" ]; then
+        _log_err "无法定位当前运行文件路径，请先下载保存为文件后再更新。"
+        return 1
+    fi
+    case "$VH_UPDATE_URL" in
+        https://*) ;;
+        *)
+            _log_err "安全拦截：更新地址必须使用 https://（当前: ${VH_UPDATE_URL}）"
+            return 1 ;;
+    esac
+    case "$VH_UPDATE_URL" in
+        https://raw.githubusercontent.com/pickarm/bash/*) ;;
+        *)
+            _log_warn "检测到自定义更新源：${VH_UPDATE_URL}"
+            if [ "$NON_INTERACTIVE" -eq 1 ] || ! _prompt_yn "非默认官方仓库地址，确认继续从该源拉取更新吗？" "n"; then
+                _log_info "已取消更新。"
+                return 1
+            fi ;;
+    esac
+    if [ "$DRY_RUN" -eq 1 ]; then
+        _log_info "[模拟] 从 ${VH_UPDATE_URL} 下载校验并更新 ${self_path} 及 ${VH_SHORTCUT_PATH}"
+        return 0
+    fi
+    local self_dir
+    self_dir="$(dirname "$self_path")"
+    if [ "$(id -u)" -ne 0 ] && { [ ! -w "$self_path" ] || [ ! -w "$self_dir" ]; }; then
+        _log_err "没有写入 ${self_path} 或其目录 ${self_dir} 的权限，请使用 root/sudo 运行。"
+        return 1
+    fi
+
+    local tmp
+    tmp=$(mktemp /tmp/vpsh_update.XXXXXX 2>/dev/null) || { _log_err "创建临时文件失败"; return 1; }
+    _log_info "正在从远端拉取最新版本并校验..."
+    if ! _download_to_file "$VH_UPDATE_URL" "$tmp"; then
+        rm -f "$tmp"
+        _log_err "下载更新失败，请检查网络连接或 GitHub 访问状态。"
+        return 1
+    fi
+
+    local bytes cr_cnt remote_ver local_hash remote_hash
+    bytes=$(wc -c < "$tmp" 2>/dev/null | tr -cd '0-9')
+    cr_cnt=$(tr -cd '\r' < "$tmp" 2>/dev/null | wc -c | tr -cd '0-9')
+    if [ "${bytes:-0}" -lt 10000 ] || [ "${cr_cnt:-0}" -ne 0 ] || ! grep -q '^VH_VERSION=' "$tmp" 2>/dev/null || ! grep -q 'vps_harden\.sh' "$tmp" 2>/dev/null; then
+        rm -f "$tmp"
+        _log_err "远端文件完整性校验未通过（体积异常、含 CRLF 或缺少脚本标识），已安全放弃更新！"
+        return 1
+    fi
+    if ! bash -n "$tmp" >/dev/null 2>&1; then
+        rm -f "$tmp"
+        _log_err "远端脚本语法检查未通过（bash -n 失败），已安全放弃更新！"
+        return 1
+    fi
+
+    remote_ver=$(awk -F'"' '/^VH_VERSION="/{print $2; exit}' "$tmp" 2>/dev/null || echo "未知")
+    local_hash=$(_sha256_short "$self_path")
+    remote_hash=$(_sha256_short "$tmp")
+    echo "  当前版本 : v${VH_VERSION}  (sha256: ${local_hash})"
+    echo "  远端版本 : v${remote_ver}  (sha256: ${remote_hash})"
+
+    if [ "$remote_ver" = "$VH_VERSION" ] && [ "$local_hash" = "$remote_hash" ] && [ "$local_hash" != "未知" ]; then
+        _log_ok "当前已经是最新版本，无需更新。"
+        if [ "$NON_INTERACTIVE" -eq 1 ] || ! _prompt_yn "是否仍要强制重新覆盖安装？" "n"; then
+            rm -f "$tmp"
+            return 0
+        fi
+    else
+        if [ "$NON_INTERACTIVE" -eq 0 ] && ! _prompt_yn "校验通过！确认更新到 v${remote_ver} 吗？（自动备份旧版脚本）" "y"; then
+            rm -f "$tmp"
+            _log_info "已取消更新。"
+            return 0
+        fi
+    fi
+
+    # 独立备份旧版脚本（不覆盖 latest_backup 系统配置回滚指针）
+    if [ -w "$VH_BACKUP_ROOT" ] || mkdir -p "$VH_BACKUP_ROOT" 2>/dev/null; then
+        local sbk="${VH_BACKUP_ROOT}/script-v${VH_VERSION}-$(date '+%Y%m%d-%H%M%S' 2>/dev/null || echo 0).sh"
+        cp -a "$self_path" "$sbk" 2>/dev/null && chmod 600 "$sbk" 2>/dev/null && _log_info "已备份旧版脚本至: ${sbk}"
+    fi
+
+    local dst_tmp="${self_path}.upd.$$"
+    cp -f "$tmp" "$dst_tmp" && chmod 755 "$dst_tmp" && mv -f "$dst_tmp" "$self_path" || { rm -f "$tmp" "$dst_tmp"; _log_err "替换脚本失败！"; return 1; }
+    _fix_bin_selinux "$self_path"
+
+    if [ -e "$VH_SHORTCUT_PATH" ] && [ "$(readlink -f "$VH_SHORTCUT_PATH" 2>/dev/null || echo "")" != "$self_path" ]; then
+        local sc_tmp="${VH_SHORTCUT_PATH}.upd.$$"
+        if cp -f "$tmp" "$sc_tmp" && chmod 755 "$sc_tmp" && mv -f "$sc_tmp" "$VH_SHORTCUT_PATH"; then
+            _fix_bin_selinux "$VH_SHORTCUT_PATH"
+        else
+            rm -f "$sc_tmp" "$tmp"
+            _log_warn "主脚本已更新至 v${remote_ver}，但同步快捷命令 ${VH_SHORTCUT_PATH} 失败，请手动执行 ${VH_SHORTCUT_NAME} install！"
+            return 1
+        fi
+    fi
+    rm -f "$tmp"
+    _log_ok "脚本已成功更新至 v${remote_ver}！"
+
+    if [ "$MODE" = "menu" ] && [ "$NON_INTERACTIVE" -eq 0 ] && _prompt_yn "是否立即重新加载进入新版 ${VH_SHORTCUT_NAME} 面板？" "y"; then
+        exec bash "$self_path" menu
+    fi
+    return 0
+}
+
+# ==============================================================================
+# 一键放行 / 管理防火墙端口 & 交互式子菜单（对齐 vasma 体验）
+# ==============================================================================
+
+_expand_port_specs() {
+    # 支持: 443 | 443/tcp | 443/udp | 443/both | 80,443 | 20000-50000/udp | 30000:40000/udp
+    # 输出每行: PORT_DASH<TAB>PROTO（严格校验 1..65535 且 start <= end）
+    local raw="$1" tok p pr s e
+    for tok in $(_parse_allow_ports "$raw"); do
+        p="$tok"; pr="tcp"
+        if [[ "$tok" == */* ]]; then
+            p="${tok%%/*}"
+            pr="${tok##*/}"
+            pr="${pr,,}"
+        fi
+        p="${p//:/-}"
+        if [[ "$p" == *-* ]]; then
+            s="${p%%-*}"; e="${p##*-}"
+            _is_valid_port "$s" && _is_valid_port "$e" && [ "$s" -le "$e" ] || continue
+        else
+            _is_valid_port "$p" || continue
+        fi
+        case "$pr" in
+            tcp|udp) printf '%s\t%s\n' "$p" "$pr" ;;
+            both|all|tcp+udp) printf '%s\ttcp\n%s\tudp\n' "$p" "$p" ;;
+        esac
+    done
+}
+
+_port_spec_contains() {
+    # 判断端口段/单端口 spec ($1) 是否包含单个端口 port ($2)
+    local spec="$1" target="$2" s e
+    _is_valid_port "$target" || return 1
+    if [[ "$spec" == *-* ]]; then
+        s="${spec%%-*}"; e="${spec##*-}"
+        _is_int "$s" && _is_int "$e" && [ "$target" -ge "$s" ] && [ "$target" -le "$e" ]
+    else
+        [ "$spec" = "$target" ]
+    fi
+}
+
+_is_protected_ssh_port() {
+    local check_p="$1" check_pr="$2"
+    [ "$check_pr" != "tcp" ] && return 1
+    local sess_p sp
+    sess_p=$(_get_current_session_port)
+    [ -n "$sess_p" ] && _port_spec_contains "$check_p" "$sess_p" && return 0
+    for sp in $(printf '%s,%s' "$CURRENT_SSH_PORTS" "$ACTIVE_NEW_SSH_PORT" | tr ',' ' '); do
+        [ -n "$sp" ] && _port_spec_contains "$check_p" "$sp" && return 0
+    done
+    return 1
+}
+
+_ensure_fw_ready_for_port_ops() {
+    if [ "$IS_CONTAINER" -eq 1 ]; then
+        _log_warn "检测到容器环境（${VIRT_TYPE}），通常无独立防火墙内核权限，跳过。"
+        return 1
+    fi
+    _detect_firewall
+    if [ "$FW_TYPE" != "none" ]; then
+        return 0
+    fi
+    _log_warn "当前尚未启用系统防火墙，首次一键放行前需先安全启用防火墙（会先自动放行全部 SSH 端口）。"
+    if [ "$NON_INTERACTIVE" -eq 0 ] && ! _prompt_yn "立即初始化并启用防火墙（自动保留 SSH 及当前公网监听端口）吗？" "y"; then
+        return 1
+    fi
+    _step7_firewall
+    _detect_firewall
+    [ "$FW_TYPE" != "none" ]
+}
+
+_quick_allow_specs() {
+    local spec="$1"
+    [ -n "$spec" ] || { _log_warn "未输入有效端口。"; return 1; }
+    local expanded
+    expanded=$(_expand_port_specs "$spec")
+    [ -n "$expanded" ] || { _log_err "未解析到合法端口（示例：443、80/tcp,443/both、20000-50000/udp）。"; return 1; }
+
+    _ensure_fw_ready_for_port_ops || return 1
+    if [ "$DRY_RUN" -eq 0 ]; then
+        [ -n "$VH_BACKUP_DIR" ] || _init_backup
+        _snapshot_firewall
+        _write_rollback_meta
+    fi
+
+    local p pr ok=0 fail=0
+    while IFS=$'\t' read -r p pr || [ -n "$p" ]; do
+        [ -n "$p" ] || continue
+        if _fw_open_port "$p" "$pr"; then
+            _log_ok "已放行: ${p}/${pr}"
+            ok=$((ok + 1))
+        else
+            _log_warn "放行失败: ${p}/${pr}"
+            fail=$((fail + 1))
+        fi
+    done <<< "$expanded"
+    _fw_reload_active >/dev/null 2>&1 || true
+    _log_ok "完成：成功 ${ok} 条，失败 ${fail} 条（防火墙: ${FW_TYPE}）。"
+}
+
+_quick_allow_all_listening() {
+    _detect_ssh_env
+    local excl="$CURRENT_SSH_PORTS"
+    [ -n "$ACTIVE_NEW_SSH_PORT" ] && excl="${excl},${ACTIVE_NEW_SSH_PORT}"
+    local raw lp lpr lsrc list=""
+    raw=$(_discover_public_listening_ports "$excl")
+    if [ -z "$raw" ]; then
+        _log_info "未检测到除 SSH 外的其他公网监听或 NAT/nft 重定向端口。"
+        return 0
+    fi
+    echo "检测到以下非 SSH 公网监听 / NAT 重定向端口（含八合一节点与跳跃端口段）："
+    while IFS=$'\t' read -r lp lpr lsrc || [ -n "$lp" ]; do
+        [ -n "$lp" ] || continue
+        printf '  - %s/%s  (%s)\n' "$lp" "$lpr" "$lsrc"
+        list="${list:+${list},}${lp}/${lpr}"
+    done <<< "$raw"
+    if [ "$NON_INTERACTIVE" -eq 0 ] && [ "$DRY_RUN" -eq 0 ] && ! _prompt_yn "确认一键全部放行上述端口吗？" "y"; then
+        _log_info "已取消。"
+        return 0
+    fi
+    _quick_allow_specs "$list"
+}
+
+_quick_close_specs() {
+    local spec="$1"
+    _detect_firewall
+    [ "$FW_TYPE" = "none" ] && { _log_warn "当前未启用任何受管防火墙，无需移除。"; return 0; }
+    local expanded
+    expanded=$(_expand_port_specs "$spec")
+    [ -n "$expanded" ] || { _log_err "未解析到合法端口。"; return 1; }
+
+    if [ "$DRY_RUN" -eq 0 ]; then
+        [ -n "$VH_BACKUP_DIR" ] || _init_backup
+        _snapshot_firewall
+        _write_rollback_meta
+    fi
+
+    local p pr
+    while IFS=$'\t' read -r p pr || [ -n "$p" ]; do
+        [ -n "$p" ] || continue
+        if _is_protected_ssh_port "$p" "$pr"; then
+            _log_err "安全拦截：${p}/tcp 包含当前受保护 SSH 端口，禁止在此处一键关闭！"
+            continue
+        fi
+        if _fw_close_port "$p" "$pr"; then
+            _log_ok "已移除放行: ${p}/${pr}"
+        fi
+    done <<< "$expanded"
+    _fw_reload_active >/dev/null 2>&1 || true
+}
+
+_show_firewall_status() {
+    _detect_firewall
+    echo "--- 当前防火墙状态 (${FW_TYPE}) ---"
+    case "$FW_TYPE" in
+        ufw)       ufw status verbose 2>/dev/null || true ;;
+        firewalld) firewall-cmd --zone="$FW_ZONE" --list-all 2>/dev/null || true ;;
+        nftables)  nft list table inet vps_harden 2>/dev/null || nft list ruleset 2>/dev/null | head -n 60 || true ;;
+        iptables)  iptables -S INPUT 2>/dev/null || true; ip6tables -S INPUT 2>/dev/null | head -n 20 || true ;;
+        *)         echo "  （当前未启用受管防火墙）" ;;
+    esac
+    echo ""
+    echo "--- 当前公网监听与 NAT/nft 重定向端口 ---"
+    local raw
+    raw=$(_discover_public_listening_ports "")
+    if [ -n "$raw" ]; then
+        printf '%s\n' "$raw" | awk -F'\t' '{printf "  - %-14s %-4s (%s)\n", $1, $2, $3}'
+    else
+        echo "  （未检测到对外监听端口）"
+    fi
+}
+
+_menu_pause() {
+    [ "$NON_INTERACTIVE" -eq 1 ] && return 0
+    [ -r /dev/tty ] || return 0
+    printf '\n按回车返回菜单...' >&2
+    IFS= read -r _ </dev/tty || true
+}
+
+_menu_ports() {
+    while true; do
+        _detect_env
+        local excl="$CURRENT_SSH_PORTS" cnt=0
+        cnt=$(_discover_public_listening_ports "$excl" | awk 'NF{c++} END{print c+0}')
+        printf '\n%b================================================================%b\n' "$BOLD" "$NC"
+        printf '%b一键放行 / 管理防火墙端口%b  (当前: %s | SSH 保护: %s | 待放/监听: %s 条)\n' "$BOLD" "$NC" "$FW_TYPE" "$CURRENT_SSH_PORTS" "$cnt"
+        printf '%b----------------------------------------------------------------%b\n' "$CYAN" "$NC"
+        echo "  [1] 一键自动放行全部公网监听 + 八合一 NAT/nft 跳跃端口段"
+        echo "  [2] 手动一键放行端口/端口段（如 443、80,443/both、20000-50000/udp）"
+        echo "  [3] 一键关闭/移除已放行端口（自动保护 SSH 端口防锁死）"
+        echo "  [4] 查看当前防火墙规则与公网监听端口对比"
+        echo "  [5] 按向导初始化/重配防火墙（第 7 项）"
+        echo "  [0] 返回主菜单"
+        local c
+        c=$(_prompt_line "请选择操作编号 [0-5]" "1")
+        case "$c" in
+            1) VH_BACKUP_DIR=""; _quick_allow_all_listening; _menu_pause ;;
+            2)
+                local pspec
+                pspec=$(_prompt_line "请输入要放行的端口/范围（多个用逗号分隔，如 80/tcp,443/both,20000-50000/udp）" "")
+                [ -n "$pspec" ] && { VH_BACKUP_DIR=""; _quick_allow_specs "$pspec"; }
+                _menu_pause ;;
+            3)
+                local rspec
+                rspec=$(_prompt_line "请输入要移除放行的端口/范围（如 8080/tcp 或 30000-40000/udp）" "")
+                [ -n "$rspec" ] && { VH_BACKUP_DIR=""; _quick_close_specs "$rspec"; }
+                _menu_pause ;;
+            4) _show_firewall_status; _menu_pause ;;
+            5) [ "$DRY_RUN" -eq 0 ] && _init_backup; _step7_firewall; _menu_pause ;;
+            0|q|Q) return 0 ;;
+            *) _log_warn "无效选项: ${c}" ;;
+        esac
+    done
+}
+
+_menu_ssh() {
+    while true; do
+        _detect_ssh_env
+        local ph="未切换"
+        [ -f "$VH_STATE_FILE" ] && ph=$(awk -F= '$1=="SSH_PHASE"{v=$2; gsub(/^'\''|'\''$/,"",v); print v; exit}' "$VH_STATE_FILE" 2>/dev/null || echo "未切换")
+        printf '\n%b================================================================%b\n' "$BOLD" "$NC"
+        printf '%bSSH 安全加固子菜单%b  (当前端口: %s | socket=%s | 阶段: %s)\n' "$BOLD" "$NC" "$CURRENT_SSH_PORTS" "$SSH_SOCKET_ACTIVE" "${ph:-无}"
+        printf '%b----------------------------------------------------------------%b\n' "$CYAN" "$NC"
+        echo "  [1] 检查/粘贴本地公钥并加固 ~/.ssh 权限（700/600）"
+        echo "  [2] 切换高位 SSH 端口 + 禁密码（两阶段防锁死 Phase A）"
+        echo "  [3] 确认新端口免密登录后收口（关闭旧端口与密码登录）"
+        echo "  [4] 打印本机 ~/.ssh/config 快捷连接片段"
+        echo "  [0] 返回主菜单"
+        local c
+        c=$(_prompt_line "请选择操作编号 [0-4]" "0")
+        case "$c" in
+            1) [ "$DRY_RUN" -eq 0 ] && _init_backup; _step4_ssh_pubkey; _step5_verify_key_gate; _menu_pause ;;
+            2)
+                [ "$DRY_RUN" -eq 0 ] && _init_backup
+                _step4_ssh_pubkey; _step5_verify_key_gate; _step6_ssh_harden_phase_a
+                _menu_pause ;;
+            3)
+                _load_kv_whitelist "$VH_STATE_FILE" "OLD_SSH_PORTS_SAVED ACTIVE_NEW_SSH_PORT TARGET_SSH_USER SSH_PHASE SSH_BACKUP_DIR" || { _log_warn "未找到待收口的 Phase A 状态。"; _menu_pause; continue; }
+                if [ "$SSH_PHASE" != "a" ]; then
+                    _log_warn "当前阶段为 ${SSH_PHASE}（非待收口状态 a）。"
+                else
+                    VH_BACKUP_DIR="${SSH_BACKUP_DIR:-}"
+                    if [ -z "$VH_BACKUP_DIR" ] || [ ! -d "$VH_BACKUP_DIR" ]; then _init_backup
+                    else
+                        VH_CREATED_LIST="${VH_BACKUP_DIR}/created_files.list"
+                        VH_BACKED_LIST="${VH_BACKUP_DIR}/backed_files.list"
+                        touch "$VH_CREATED_LIST" "$VH_BACKED_LIST" 2>/dev/null || true
+                    fi
+                    _step6_ssh_harden_phase_b
+                    _update_fail2ban_sshd_port "$ACTIVE_NEW_SSH_PORT"
+                fi
+                _menu_pause ;;
+            4) _print_ssh_config_snippet "<你的VPS_IP>" "${ACTIVE_NEW_SSH_PORT:-${CURRENT_SSH_PORTS%%,*}}" "$TARGET_SSH_USER" "myvps"; _menu_pause ;;
+            0|q|Q) return 0 ;;
+            *) _log_warn "无效选项: ${c}" ;;
+        esac
+    done
+}
+
+_menu_fail2ban() {
+    while true; do
+        printf '\n%b================================================================%b\n' "$BOLD" "$NC"
+        printf '%bFail2ban 防爆破管理%b\n' "$BOLD" "$NC"
+        printf '%b----------------------------------------------------------------%b\n' "$CYAN" "$NC"
+        echo "  [1] 安装并配置 Fail2ban（sshd 自动匹配当前端口）"
+        echo "  [2] 查看 sshd 防爆破状态与已封禁 IP"
+        echo "  [3] 手动解封指定 IP"
+        echo "  [0] 返回主菜单"
+        local c
+        c=$(_prompt_line "请选择操作编号 [0-3]" "2")
+        case "$c" in
+            1) [ "$DRY_RUN" -eq 0 ] && _init_backup; _step8_fail2ban; _menu_pause ;;
+            2)
+                if command -v fail2ban-client >/dev/null 2>&1; then fail2ban-client status sshd 2>&1 || true
+                else _log_warn "尚未安装 fail2ban。"; fi
+                _menu_pause ;;
+            3)
+                local ip
+                ip=$(_prompt_line "请输入要解封的 IP" "")
+                [ -n "$ip" ] && command -v fail2ban-client >/dev/null 2>&1 && { fail2ban-client set sshd unbanip "$ip" || true; }
+                _menu_pause ;;
+            0|q|Q) return 0 ;;
+            *) _log_warn "无效选项: ${c}" ;;
+        esac
+    done
+}
+
+_run_apply_wizard() {
+    _report_reset
+    [ "$DRY_RUN" -eq 0 ] && _init_backup
+
+    _should_run_step 1  && _ask_step 1  "新鸡安全基线只读审计" "检查 authorized_keys 指纹、计划任务、自定义自启服务与监听端口（纯只读不改文件）" "y" && _step1_audit
+    _should_run_step 2  && _ask_step 2  "系统更新与基础工具安装" "使用 ${PKG_MGR} 非交互更新软件包，并补齐 curl/wget/git/htop/tmux/unzip/lsof/jq" "y" && _step2_update_and_tools
+    _should_run_step 3  && _ask_step 3  "时区与 NTP 时钟同步" "将时区设为 ${TARGET_TIMEZONE} 并启用 chrony 或 systemd-timesyncd（容器环境自动跳过校时）" "y" && _step3_timezone_ntp
+    _should_run_step 4  && _ask_step 4  "SSH 公钥检查与权限加固" "检查用户 ${TARGET_SSH_USER} 的 authorized_keys（绝不触碰或上传私钥）并收紧 700/600 权限" "y" && _step4_ssh_pubkey
+    _should_run_step 5  && _ask_step 5  "私钥免密实测硬闸门" "核验你是否已在本地实测免密登录成功，未通过前绝不修改 SSH 或禁密码" "y" && _step5_verify_key_gate
+    _should_run_step 6  && _ask_step 6  "修改高位 SSH 端口 + 禁密码" "两阶段过渡（先保留旧端口再加开 20000-60000 新端口），实测新端口成功后再收口禁密码" "y" && _step6_ssh_harden_phase_a
+    _should_run_step 7  && _ask_step 7  "防火墙自适应配置" "启用默认拒入站/允出站，自动放行 SSH 及当前公网监听/NAT 跳跃端口（含八合一节点）" "y" && _step7_firewall
+    _should_run_step 8  && _ask_step 8  "Fail2ban 防爆破" "安装并启用 [sshd] 防爆破（4 次失败封 2 小时，自动匹配当前 SSH 端口与防火墙后端）" "y" && _step8_fail2ban
+    _should_run_step 9  && _ask_step 9  "内存保底 (ZRAM/Swap)" "按当前内存 ${MEM_TOTAL_MB}MB / 余盘 ${DISK_AVAIL_MB}MB / Swap ${SWAP_TOTAL_MB}MB 自适应配置 ZRAM 或 /swapfile" "y" && _step9_memory_swap
+    _should_run_step 10 && _ask_step 10 "journald 日志容量限制" "限制系统日志最大 50M/100M 并保留 14 天，防止小盘爆盘" "y" && _step10_journald
+    _should_run_step 11 && _ask_step 11 "开启原生 BBR + fq" "内核支持时开启原生 BBR 拥塞控制与 fq 队列并持久化（不换魔改内核）" "y" && _step11_bbr
+    _should_run_step 12 && _ask_step 12 "TCP 跨国线路深度调优" "按内存 ${MEM_TOTAL_MB}MB 动态选择缓冲档位并开启 tcp_mtu_probing/slow_start_after_idle=0 等" "y" && _step12_tcp_tuning
+    _should_run_step 13 && _ask_step 13 "无人值守安全更新" "仅自动应用安全补丁、清理无用依赖，明确禁止半夜自动重启" "y" && _step13_unattended_upgrades
+    _should_run_step 14 && _ask_step 14 "公网 IP 纯净度体检" "只读查询 vpsding.com/check 汇总出口风险并附在线报告入口（不执行远端脚本）" "y" && _step14_ip_check
+
+    _print_report
+    _print_ssh_config_snippet "<你的VPS_IP>" "${ACTIVE_NEW_SSH_PORT:-${CURRENT_SSH_PORTS%%,*}}" "$TARGET_SSH_USER" "myvps"
+    if [ "$DRY_RUN" -eq 0 ] && [ -n "$VH_BACKUP_DIR" ]; then
+        echo ""
+        _log_ok "本次备份目录: ${VH_BACKUP_DIR}"
+        _log_info "查看历史备份: ${VH_SHORTCUT_NAME} rollback --list"
+        _log_info "回滚本次改动: ${VH_SHORTCUT_NAME} rollback \"${VH_BACKUP_DIR}\""
+    fi
+}
+
+_main_menu() {
+    while true; do
+        _detect_env
+        local cur_cc f2b_st sc_st
+        cur_cc=$(_sysctl_get net.ipv4.tcp_congestion_control)
+        f2b_st="未启用"
+        command -v fail2ban-client >/dev/null 2>&1 && fail2ban-client status sshd >/dev/null 2>&1 && f2b_st="运行中"
+        [ -x "$VH_SHORTCUT_PATH" ] && sc_st="已安装 (${VH_SHORTCUT_NAME})" || sc_st="未安装（选 16 安装）"
+
+        printf '\n%b================================================================%b\n' "$BOLD" "$NC"
+        printf '%b   VPS 安全加固与网络优化交互面板  v%s  (呼出命令: %s)%b\n' "$BOLD" "$VH_VERSION" "$VH_SHORTCUT_NAME" "$NC"
+        printf '%b----------------------------------------------------------------%b\n' "$CYAN" "$NC"
+        printf '  系统/内核 : %s | %s (%s)\n' "$OS_PRETTY" "$KERNEL_VER" "$VIRT_TYPE"
+        printf '  硬件/磁盘 : %s核 / 内存 %sMB / Swap %sMB / 余盘 %sMB\n' "$CPU_CORES" "$MEM_TOTAL_MB" "$SWAP_TOTAL_MB" "$DISK_AVAIL_MB"
+        printf '  SSH/防火墙: 端口 %s (socket=%s) | 防火墙=%s\n' "$CURRENT_SSH_PORTS" "$SSH_SOCKET_ACTIVE" "$FW_TYPE"
+        printf '  拥塞/防爆 : BBR=%s | Fail2ban=%s | 快捷呼出=%s\n' "${cur_cc:-?}" "$f2b_st" "$sc_st"
+        printf '%b----------------------------------------------------------------%b\n' "$CYAN" "$NC"
+        echo "  【向导与端口】"
+        echo "   [1] 一键全流程加固向导（0→14 逐项询问）"
+        echo "   [2] 只读环境侦测与安全基线审计"
+        echo "   [3] 一键放行 / 管理防火墙端口（含八合一自动放行）"
+        echo "  【基础与安全】"
+        echo "   [4] 系统更新与基础工具安装"
+        echo "   [5] 时区与 NTP 时钟同步"
+        echo "   [6] SSH 安全加固（公钥 / 改高位端口 / 收口禁密码）"
+        echo "   [7] Fail2ban 防爆破管理（安装 / 状态 / 解封）"
+        echo "  【性能与维护】"
+        echo "   [8] 内存保底优化（ZRAM / Swap 自适应）"
+        echo "   [9] 限制 systemd-journald 日志容量"
+        echo "  [10] 开启原生 BBR + fq 队列"
+        echo "  [11] TCP 跨国线路深度调优（按内存分档）"
+        echo "  [12] 无人值守安全更新（禁自动重启）"
+        echo "  【体检、回滚与脚本】"
+        echo "  [13] 公网 IP 纯净度只读体检"
+        echo "  [14] 查看验收对比报告"
+        echo "  [15] 查看历史备份 / 交互一键回滚"
+        echo "  [16] 安装 / 卸载快捷呼出命令（${VH_SHORTCUT_NAME}）"
+        echo "  [17] 检查并交互式更新脚本"
+        echo "   [0] 退出脚本"
+        printf '%b================================================================%b\n' "$BOLD" "$NC"
+
+        local choice
+        choice=$(_prompt_line "请输入菜单编号 [0-17]" "")
+        case "$choice" in
+            1)  _run_apply_wizard; _menu_pause ;;
+            2)  _step0_detect; _step1_audit; _menu_pause ;;
+            3)  _menu_ports ;;
+            4)  [ "$DRY_RUN" -eq 0 ] && _init_backup; _step2_update_and_tools; _menu_pause ;;
+            5)  [ "$DRY_RUN" -eq 0 ] && _init_backup; _step3_timezone_ntp; _menu_pause ;;
+            6)  _menu_ssh ;;
+            7)  _menu_fail2ban ;;
+            8)  [ "$DRY_RUN" -eq 0 ] && _init_backup; _step9_memory_swap; _menu_pause ;;
+            9)  [ "$DRY_RUN" -eq 0 ] && _init_backup; _step10_journald; _menu_pause ;;
+            10) [ "$DRY_RUN" -eq 0 ] && _init_backup; _step11_bbr; _menu_pause ;;
+            11) [ "$DRY_RUN" -eq 0 ] && _init_backup; _step12_tcp_tuning; _menu_pause ;;
+            12) [ "$DRY_RUN" -eq 0 ] && _init_backup; _step13_unattended_upgrades; _menu_pause ;;
+            13) _step14_ip_check; _menu_pause ;;
+            14) _print_report; _menu_pause ;;
+            15) _do_rollback ""; _menu_pause ;;
+            16)
+                if [ -x "$VH_SHORTCUT_PATH" ]; then
+                    local act
+                    act=$(_prompt_line "检测到已安装 ${VH_SHORTCUT_NAME}：输入 1 重新覆盖安装，2 卸载，0 取消" "0")
+                    [ "$act" = "1" ] && _install_shortcut
+                    [ "$act" = "2" ] && _uninstall_shortcut
+                else
+                    _install_shortcut
+                fi
+                _menu_pause ;;
+            17) _update_script; _menu_pause ;;
+            0|q|Q|exit) _log_info "已退出。随时输入 ${VH_SHORTCUT_NAME} 可再次呼出！"; return 0 ;;
+            *) _log_warn "无效选项: ${choice}（请输入 0-17）" ;;
+        esac
+    done
+}
+
+# ==============================================================================
 # 参数解析与入口（防缺参死循环、支持 --opt=val）
 # ==============================================================================
 
 _usage() {
     cat <<EOF
-用法: bash vps_harden.sh [模式] [选项]
+用法: ${VH_SHORTCUT_NAME} [模式] [选项]   （或 bash vps_harden.sh [模式] [选项]）
 
 模式:
-  apply           （默认）0→14 完整安全加固与优化（含两阶段防锁死 SSH）
-  audit           0+1 只读环境侦测与安全基线审计（零修改）
-  confirm-ssh     本地独立实测「新端口+私钥」成功后，收口 SSH 并禁密码
-  local-client    在本机电脑检查/生成 Ed25519、仅上传公钥、免密实测与配置片段
-  rollback [目录|--list] 按指定、交互选择或最近备份目录完整回滚（--list 查看历史）
-  report          输出最近一次验收对比表
+  menu             （交互终端无参数默认）纯交互式编号主菜单面板
+  apply            0→14 完整安全加固与优化（可逐项询问）
+  audit            0+1 只读环境侦测与安全基线审计（零修改）
+  ports            进入一键放行 / 管理防火墙端口子菜单
+  allow <列表>     命令行一键放行端口/端口段（如 80/tcp,443/both,20000-50000/udp）
+  allow-listening  命令行一键自动放行当前公网监听与 NAT/nft 跳跃端口段
+  confirm-ssh      本地独立实测「新端口+私钥」成功后，收口 SSH 并禁密码
+  local-client     在本机电脑检查/生成 Ed25519、仅上传公钥、免密实测与配置片段
+  rollback [目录|--list] 查看历史或按编号/目录完整回滚
+  report           输出最近一次验收对比表
+  install          安装快捷呼出命令 ${VH_SHORTCUT_PATH}
+  uninstall        卸载快捷呼出命令 ${VH_SHORTCUT_PATH}
+  update           交互式检查并安全更新脚本（校验/备份/可选热重载）
 
 常用选项:
   --dry-run                    模拟预览全部步骤，不改任何文件
@@ -3216,6 +3888,7 @@ _require_opt_val() {
 }
 
 _parse_args() {
+    local saw_mode=0 saw_batch_opt=0
     while [ "$#" -gt 0 ]; do
         local arg="$1" val=""
         case "$arg" in
@@ -3228,33 +3901,39 @@ _parse_args() {
                 ;;
         esac
         case "$1" in
-            apply|audit|confirm-ssh|local-client|rollback|report) MODE="$1"; shift ;;
-            --audit|--detect) MODE="audit"; shift ;;
-            --apply) MODE="apply"; shift ;;
-            --confirm-ssh) MODE="confirm-ssh"; shift ;;
-            --local-client|--client) MODE="local-client"; shift ;;
+            menu|apply|audit|ports|allow-listening|confirm-ssh|local-client|rollback|report|install|uninstall|update)
+                MODE="$1"; saw_mode=1; shift ;;
+            allow)
+                MODE="allow"; saw_mode=1; shift
+                _require_opt_val "allow" "${1:-}"
+                ALLOW_CLI_SPEC="$1"; shift ;;
+            --menu) MODE="menu"; saw_mode=1; shift ;;
+            --audit|--detect) MODE="audit"; saw_mode=1; shift ;;
+            --apply) MODE="apply"; saw_mode=1; shift ;;
+            --confirm-ssh) MODE="confirm-ssh"; saw_mode=1; shift ;;
+            --local-client|--client) MODE="local-client"; saw_mode=1; shift ;;
             --rollback)
-                MODE="rollback"; shift
+                MODE="rollback"; saw_mode=1; shift
                 [ "$#" -gt 0 ] && { [ "$1" = "--list" ] || [[ "$1" != -* ]]; } && { ROLLBACK_TARGET="$1"; shift; }
                 ;;
-            --dry-run) DRY_RUN=1; shift ;;
-            --non-interactive|-y) NON_INTERACTIVE=1; shift ;;
-            --no-step-prompt) STEP_PROMPT=0; shift ;;
+            --dry-run) DRY_RUN=1; saw_batch_opt=1; shift ;;
+            --non-interactive|-y) NON_INTERACTIVE=1; saw_batch_opt=1; shift ;;
+            --no-step-prompt) STEP_PROMPT=0; saw_batch_opt=1; shift ;;
             --auto-allow-listening) AUTO_ALLOW_LISTENING=1; shift ;;
             --no-auto-allow-listening) AUTO_ALLOW_LISTENING=0; shift ;;
             --ssh-user) _require_opt_val "$1" "${2:-}"; TARGET_SSH_USER="$2"; shift 2 ;;
-            --ssh-port) _require_opt_val "$1" "${2:-}"; REQUESTED_SSH_PORT="$2"; shift 2 ;;
-            --pubkey-verified) PUBKEY_VERIFIED=1; shift ;;
+            --ssh-port) _require_opt_val "$1" "${2:-}"; REQUESTED_SSH_PORT="$2"; saw_batch_opt=1; shift 2 ;;
+            --pubkey-verified) PUBKEY_VERIFIED=1; saw_batch_opt=1; shift ;;
             --disable-ssh-socket) DISABLE_SSH_SOCKET=1; shift ;;
-            --allow-ports) _require_opt_val "$1" "${2:-}"; ALLOW_PORTS="$2"; shift 2 ;;
+            --allow-ports) _require_opt_val "$1" "${2:-}"; ALLOW_PORTS="$2"; saw_batch_opt=1; shift 2 ;;
             --timezone) _require_opt_val "$1" "${2:-}"; TARGET_TIMEZONE="$2"; shift 2 ;;
-            --skip-ntp) SKIP_NTP=1; shift ;;
-            --skip-update) SKIP_UPDATE=1; shift ;;
-            --skip-ssh-harden) SKIP_SSH_HARDEN=1; shift ;;
-            --skip-check) SKIP_CHECK=1; shift ;;
+            --skip-ntp) SKIP_NTP=1; saw_batch_opt=1; shift ;;
+            --skip-update) SKIP_UPDATE=1; saw_batch_opt=1; shift ;;
+            --skip-ssh-harden) SKIP_SSH_HARDEN=1; saw_batch_opt=1; shift ;;
+            --skip-check) SKIP_CHECK=1; saw_batch_opt=1; shift ;;
             --allow-alpine-auto-upgrade) ALLOW_ALPINE_AUTO_UPGRADE=1; shift ;;
-            --only) _require_opt_val "$1" "${2:-}"; ONLY_STEPS="$2"; shift 2 ;;
-            --skip) _require_opt_val "$1" "${2:-}"; SKIP_STEPS="$2"; shift 2 ;;
+            --only) _require_opt_val "$1" "${2:-}"; ONLY_STEPS="$2"; saw_batch_opt=1; shift 2 ;;
+            --skip) _require_opt_val "$1" "${2:-}"; SKIP_STEPS="$2"; saw_batch_opt=1; shift 2 ;;
             --no-color) NO_COLOR=1; shift ;;
             --target) _require_opt_val "$1" "${2:-}"; CLIENT_TARGET="$2"; shift 2 ;;
             --user) _require_opt_val "$1" "${2:-}"; CLIENT_USER="$2"; shift 2 ;;
@@ -3264,7 +3943,7 @@ _parse_args() {
             --key) _require_opt_val "$1" "${2:-}"; CLIENT_KEY_PATH="$2"; shift 2 ;;
             --check-old-port) CLIENT_CHECK_OLD_PORT=1; shift ;;
             -h|--help|help) _usage; exit 0 ;;
-            -v|--version) echo "vps_harden.sh v${VH_VERSION}"; exit 0 ;;
+            -v|--version) echo "vps_harden.sh v${VH_VERSION} (${VH_SHORTCUT_NAME})"; exit 0 ;;
             *)
                 if [ "$MODE" = "rollback" ] && [ -z "$ROLLBACK_TARGET" ] && { [ "$1" = "--list" ] || [[ "$1" != -* ]]; }; then
                     ROLLBACK_TARGET="$1"; shift
@@ -3275,6 +3954,14 @@ _parse_args() {
                 ;;
         esac
     done
+    # 无显式模式时：交互终端默认进入纯交互式菜单（对齐 vasma），批处理参数或非 TTY 自动走 apply
+    if [ "$MODE" = "auto" ]; then
+        if [ "$saw_mode" -eq 0 ] && [ "$saw_batch_opt" -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then
+            MODE="menu"
+        else
+            MODE="apply"
+        fi
+    fi
 }
 
 main() {
@@ -3282,20 +3969,34 @@ main() {
     _setup_colors
 
     [ "$MODE" = "local-client" ] && { _run_local_client; exit 0; }
+    [ "$MODE" = "update" ] && { _update_script; exit $?; }
 
     if [ "$(uname -s 2>/dev/null || echo unknown)" != "Linux" ]; then
         _log_err "当前模式（${MODE}）仅支持在 Linux VPS 上运行；本机准备密钥请用: bash $0 local-client"
         exit 1
     fi
 
+    if [ "$MODE" = "install" ]; then _install_shortcut; exit $?; fi
+    if [ "$MODE" = "uninstall" ]; then _uninstall_shortcut; exit $?; fi
     if [ "$MODE" = "report" ]; then _detect_env; _print_report; exit 0; fi
     if [ "$MODE" = "rollback" ]; then _do_rollback "$ROLLBACK_TARGET" || exit 1; exit 0; fi
     if [ "$DRY_RUN" -eq 0 ] && [ "$MODE" != "audit" ] && [ "$(id -u)" -ne 0 ]; then
-        _log_err "需要 root 权限运行。"
+        _log_err "需要 root 权限运行（例如: sudo ${VH_SHORTCUT_NAME}）。"
         exit 1
     fi
 
     _detect_env
+
+    if [ "$MODE" = "menu" ]; then
+        [ "$OS_FAMILY" = "nixos" ] && _log_warn "检测到 NixOS（声明式系统）：仅建议使用只读审计与 IP 体检。"
+        _main_menu
+        exit 0
+    fi
+
+    if [ "$MODE" = "ports" ]; then _menu_ports; exit 0; fi
+    if [ "$MODE" = "allow" ]; then _quick_allow_specs "$ALLOW_CLI_SPEC"; exit $?; fi
+    if [ "$MODE" = "allow-listening" ]; then _quick_allow_all_listening; exit $?; fi
+
     _step0_detect
 
     if [ "$MODE" = "audit" ]; then _report_reset; _step1_audit; _print_report; exit 0; fi
@@ -3328,32 +4029,7 @@ main() {
         exit 0
     fi
 
-    _report_reset
-    [ "$DRY_RUN" -eq 0 ] && _init_backup
-
-    _should_run_step 1  && _ask_step 1  "新鸡安全基线只读审计" "检查 authorized_keys 指纹、计划任务、自定义自启服务与监听端口（纯只读不改文件）" "y" && _step1_audit
-    _should_run_step 2  && _ask_step 2  "系统更新与基础工具安装" "使用 ${PKG_MGR} 非交互更新软件包，并补齐 curl/wget/git/htop/tmux/unzip/lsof/jq" "y" && _step2_update_and_tools
-    _should_run_step 3  && _ask_step 3  "时区与 NTP 时钟同步" "将时区设为 ${TARGET_TIMEZONE} 并启用 chrony 或 systemd-timesyncd（容器环境自动跳过校时）" "y" && _step3_timezone_ntp
-    _should_run_step 4  && _ask_step 4  "SSH 公钥检查与权限加固" "检查用户 ${TARGET_SSH_USER} 的 authorized_keys（绝不触碰或上传私钥）并收紧 700/600 权限" "y" && _step4_ssh_pubkey
-    _should_run_step 5  && _ask_step 5  "私钥免密实测硬闸门" "核验你是否已在本地实测免密登录成功，未通过前绝不修改 SSH 或禁密码" "y" && _step5_verify_key_gate
-    _should_run_step 6  && _ask_step 6  "修改高位 SSH 端口 + 禁密码" "两阶段过渡（先保留旧端口再加开 20000-60000 新端口），实测新端口成功后再收口禁密码" "y" && _step6_ssh_harden_phase_a
-    _should_run_step 7  && _ask_step 7  "防火墙自适应配置" "启用默认拒入站/允出站，自动放行 SSH 及当前公网监听/NAT 跳跃端口（含八合一节点）" "y" && _step7_firewall
-    _should_run_step 8  && _ask_step 8  "Fail2ban 防爆破" "安装并启用 [sshd] 防爆破（4 次失败封 2 小时，自动匹配当前 SSH 端口与防火墙后端）" "y" && _step8_fail2ban
-    _should_run_step 9  && _ask_step 9  "内存保底 (ZRAM/Swap)" "按当前内存 ${MEM_TOTAL_MB}MB / 余盘 ${DISK_AVAIL_MB}MB / Swap ${SWAP_TOTAL_MB}MB 自适应配置 ZRAM 或 /swapfile" "y" && _step9_memory_swap
-    _should_run_step 10 && _ask_step 10 "journald 日志容量限制" "限制系统日志最大 50M/100M 并保留 14 天，防止小盘爆盘" "y" && _step10_journald
-    _should_run_step 11 && _ask_step 11 "开启原生 BBR + fq" "内核支持时开启原生 BBR 拥塞控制与 fq 队列并持久化（不换魔改内核）" "y" && _step11_bbr
-    _should_run_step 12 && _ask_step 12 "TCP 跨国线路深度调优" "按内存 ${MEM_TOTAL_MB}MB 动态选择缓冲档位并开启 tcp_mtu_probing/slow_start_after_idle=0 等" "y" && _step12_tcp_tuning
-    _should_run_step 13 && _ask_step 13 "无人值守安全更新" "仅自动应用安全补丁、清理无用依赖，明确禁止半夜自动重启" "y" && _step13_unattended_upgrades
-    _should_run_step 14 && _ask_step 14 "公网 IP 纯净度体检" "只读查询 vpsding.com/check 汇总出口风险并附在线报告入口（不执行远端脚本）" "y" && _step14_ip_check
-
-    _print_report
-    _print_ssh_config_snippet "<你的VPS_IP>" "${ACTIVE_NEW_SSH_PORT:-${CURRENT_SSH_PORTS%%,*}}" "$TARGET_SSH_USER" "myvps"
-    if [ "$DRY_RUN" -eq 0 ] && [ -n "$VH_BACKUP_DIR" ]; then
-        echo ""
-        _log_ok "本次备份目录: ${VH_BACKUP_DIR}"
-        _log_info "查看历史备份: sh \"$0\" rollback --list"
-        _log_info "回滚本次改动: sh \"$0\" rollback \"${VH_BACKUP_DIR}\""
-    fi
+    _run_apply_wizard
 }
 
 main "$@"
